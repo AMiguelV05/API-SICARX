@@ -77,6 +77,18 @@ class Settings(BaseSettings):
         """Venta sobre pedido encendida y con credenciales de URREA para confirmarla."""
         return bool(self.URREA_BACKORDER_ENABLED and self.URREA_USER and self.URREA_PASSWORD)
 
+    # Bucket R2 publico para archivos del sitio (imagenes de banners, ver r2_storage.py).
+    # Distinto del bucket de backups y con un token limitado a este bucket. Opcionales: sin
+    # ellas la subida de imagenes responde 503 y el worker no limpia huerfanas; lo demas
+    # funciona. En Railway van en AMBOS servicios (api sube, worker limpia).
+    MEDIA_R2_ACCOUNT_ID: Optional[str] = None
+    MEDIA_R2_ACCESS_KEY_ID: Optional[str] = None
+    MEDIA_R2_SECRET_ACCESS_KEY: Optional[str] = None
+    MEDIA_R2_BUCKET: Optional[str] = None
+    # Dominio propio conectado al bucket, p. ej. https://media.ejemplo.com (r2.dev tiene
+    # limite de tasa, no es para produccion).
+    MEDIA_PUBLIC_BASE_URL: Optional[str] = None
+
     # Firma los JWT de sesion de AdminUser (login admin, ver security.py::get_current_admin).
     # Dominio de firma separado de CLIENT_JWT_SECRET a proposito - distinto radio de
     # impacto si alguno de los dos se filtra. Reemplaza al antiguo ADMIN_API_KEY
