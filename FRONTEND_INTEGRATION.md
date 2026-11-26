@@ -281,6 +281,30 @@ Para el selector de cantidad cuando el cliente pide más de `stock` y `backorder
 
 Todos responden `{ "docs": [ProductBasic] }` y pueden venir vacíos: en ese caso oculta la sección.
 
+### `GET /v1/banners?placement=HOME_HERO`
+
+Banners administrados desde el panel: el carrusel de la home (`HOME_HERO`) y los promocionales
+(`HOME_PROMO`). `placement` es opcional; sin él trae todos. Solo vienen los activos y dentro de
+su ventana de fechas, ya ordenados (por `placement` y luego en el orden del admin). Sin
+paginar.
+
+```json
+{ "docs": [ {
+  "uuid": "...", "placement": "HOME_HERO", "altText": "Hasta 30% en herramientas",
+  "linkUrl": "/ofertas?utm_source=home",
+  "desktopImage": { "url": "https://.../banners/....webp", "width": 1920, "height": 600 },
+  "mobileImage": { "url": "https://.../banners/....webp", "width": 800, "height": 1000 }
+} ] }
+```
+
+- **Cachea del lado del servidor**: `fetch(url, { next: { revalidate: 60, tags: ["banners"] } })`. Así un cambio en el panel, o un banner programado que empieza o termina, aparece en ≤ 60 s sin redeploy.
+- `docs` vacío para un placement → no renderices la sección. No dejes banners de respaldo en el código.
+- El texto va dentro de la imagen: usa siempre `altText` como `alt`.
+- `mobileImage: null` → usa `desktopImage` también en móvil. Con las dos, usa `<picture>` con `<source media="(max-width: 767px)" srcset={mobileImage.url}>`, y pon `width`/`height` para evitar saltos de layout.
+- Primer slide del hero: `fetchpriority="high"` y sin lazy-load (es el LCP). El resto, `loading="lazy"`.
+- Si usas `next/image`, ponle `unoptimized` y agrega el dominio de las imágenes a `images.remotePatterns`: ya vienen en WebP y a su tamaño, y la optimización en el servidor de Next solo gastaría RAM.
+- `linkUrl`: si empieza con `/`, es una ruta interna (`<Link>`); si es `https://`, externa (`<a target="_blank" rel="noopener">`); `null` = el banner no es clickeable. Nunca viene otro esquema.
+
 ### `GET /v1/products/brands?taxonomyUuid=...`
 
 `{ "docs": ["Bosch", "Pretul", "Truper"] }`: marcas con al menos un producto activo, sin

@@ -422,6 +422,70 @@ Objeto: `{ uuid, root, synonyms, kind: "MULTI_WAY" | "ONE_WAY", createdAt, updat
 
 ---
 
+## Banners de la tienda
+
+Carrusel de la home (`HOME_HERO`) y banners promocionales (`HOME_PROMO`). El texto va dentro de
+la imagen; el storefront los lee de `GET /v1/banners` y los muestra en ≤ 60 s, sin redeploy.
+
+Flujo: **1)** subir la imagen de desktop (y opcionalmente la de móvil) → **2)** crear el banner
+con los `uuid` devueltos. Para cambiar una imagen, se sube otra y se hace `PATCH`.
+
+### Imágenes: `POST /v1/admin/banners/images`
+
+`multipart/form-data` con `file` (JPG, PNG o WebP, máximo 5 MB), `placement` y `variant`
+(`DESKTOP` | `MOBILE`). Medidas esperadas (o más grandes en la misma proporción, ±3 %; hasta
+20 % más chicas de ancho):
+
+| Placement | `DESKTOP` | `MOBILE` |
+|---|---|---|
+| `HOME_HERO` | 1920×600 | 800×1000 |
+| `HOME_PROMO` | 900×450 | 800×800 |
+
+Se convierte a WebP sin metadatos y se reduce al ancho objetivo. Respuesta `201`:
+`{ uuid, url, width, height, placement, variant, sizeBytes, createdAt }`. Muestra `url` como
+vista previa.
+
+- `413` más de 5 MB; `415` formato no soportado o archivo dañado; `422` proporción o tamaño
+  (el `detail` dice las medidas esperadas); `502` falló el guardado (reintentar); `503`
+  almacenamiento no configurado.
+- Una imagen que ningún banner usa se borra a las 24 h: súbela al momento de crear o editar.
+
+### Banners
+
+Objeto:
+
+```json
+{
+  "uuid": "...", "placement": "HOME_HERO", "title": "Buen Fin 2026", "altText": "Hasta 30% en herramientas",
+  "linkUrl": "/ofertas?utm_source=home", "position": 0, "isActive": true,
+  "startsAt": "2026-11-13T00:00:00-06:00", "endsAt": "2026-11-18T00:00:00-06:00",
+  "status": "SCHEDULED",
+  "desktopImage": { "uuid": "...", "url": "https://...", "width": 1920, "height": 600, "placement": "HOME_HERO", "variant": "DESKTOP", "sizeBytes": 183021, "createdAt": "..." },
+  "mobileImage": null,
+  "createdAt": "...", "updatedAt": "..."
+}
+```
+
+- `title` es interno (no se muestra en la tienda); `altText` es lo que dice la imagen (accesibilidad), obligatorio.
+- `linkUrl`: ruta interna que empieza con `/` o URL `https://`; `null` = sin link. Se rechazan `//dominio`, `http://`, `javascript:` y similares.
+- `startsAt`/`endsAt`: ISO 8601 **con zona horaria** (manda la hora de México con su offset). Opcionales; `endsAt` debe ser posterior a `startsAt`. Visible desde `startsAt` (incluido) hasta `endsAt` (excluido).
+- `status` (calculado): `LIVE` (visible ahora), `SCHEDULED`, `EXPIRED`, `INACTIVE` (`isActive: false`).
+- `mobileImage: null` = en móvil se usa la de desktop.
+
+| Ruta | Notas |
+|---|---|
+| `GET /v1/admin/banners?placement=&status=&limit=&offset=` | `{ total, docs }`, por placement y `position` |
+| `GET /v1/admin/banners/{uuid}` | `404` si no existe |
+| `POST /v1/admin/banners` `{ placement, title, altText, linkUrl?, desktopImageUuid, mobileImageUuid?, isActive?, startsAt?, endsAt? }` | `201`; queda al final de su placement |
+| `PATCH /v1/admin/banners/{uuid}` | Parcial; `null` explícito quita `linkUrl`, `mobileImageUuid`, `startsAt` o `endsAt`. `placement` no se cambia |
+| `PUT /v1/admin/banners/order` `{ placement, uuids }` | `uuids` = **todos** los banners del placement (de cualquier estado) en el nuevo orden. `409` si falta, sobra o se repite alguno: recarga la lista |
+| `DELETE /v1/admin/banners/{uuid}` | **super_admin**, `204`. El staff apaga con `isActive: false` |
+
+- `422` además si la imagen no existe o se subió para otro placement o variante.
+- Auditados: `banner.create`, `banner.update`, `banner.reorder`, `banner.delete`.
+
+---
+
 ## Cupones
 
 - `discountType`: `PERCENTAGE` (con tope opcional `maxDiscountAmount`) o `FIXED_AMOUNT`.

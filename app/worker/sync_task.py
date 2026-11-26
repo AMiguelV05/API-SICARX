@@ -29,6 +29,7 @@ from app.worker.stock_alert_worker import scheduled_stock_alert_job
 from app.worker.wishlist_price_drop_worker import scheduled_price_drop_job
 from app.worker.abandoned_cart_worker import scheduled_abandoned_cart_job
 from app.worker.shipping_quote_worker import scheduled_shipping_quote_prune_job
+from app.worker.banner_image_cleanup_worker import scheduled_banner_image_cleanup_job
 from app.worker.urrea_sync_worker import scheduled_urrea_sync_job
 from app.worker.search_index_worker import (
     ensure_index_on_startup,
@@ -479,6 +480,8 @@ async def main():
     scheduler.add_job(scheduled_abandoned_cart_job, 'interval', minutes=30, max_instances=1, coalesce=True)
     # Cotizaciones de envio del checkout con mas de 30 dias.
     scheduler.add_job(scheduled_shipping_quote_prune_job, 'interval', hours=24, max_instances=1, coalesce=True)
+    # Imagenes de banners sin usar con mas de 24 h (no-op sin MEDIA_R2_*).
+    scheduler.add_job(scheduled_banner_image_cleanup_job, 'interval', hours=24, max_instances=1, coalesce=True)
     # Catalogo y disponibilidad masiva de URREA (no-op sin URREA_USER/URREA_PASSWORD). Revisa
     # cada minuto si toca (cada 3 h, o antes si un admin lo pidio) - ver urrea_sync_worker.py.
     scheduler.add_job(scheduled_urrea_sync_job, 'interval', minutes=1, max_instances=1, coalesce=True)
