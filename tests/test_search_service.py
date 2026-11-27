@@ -155,7 +155,18 @@ async def test_search_uses_typesense_order_total_and_live_price(db, typesense_on
     assert (stats["per_page"], stats["facet_by"], stats["q"]) == (0, "price", "martillo")
     assert main["q"] == "martillo"  # normalizado (singular)
     assert main["filter_by"] == "in_stock:=true"
-    assert pin["filter_by"] == "sku_lower:=`martillos` && in_stock:=true"
+    assert pin["filter_by"] == "(sku_lower:=`martillos` || additional_skus:=`martillos`) && in_stock:=true"
+    assert pin["sort_by"] == "_eval(sku_lower:=`martillos`):desc,sales_count:desc"
+
+
+def test_exact_sku_pin_also_matches_compacted_additional_codes():
+    """El codigo de URREA "BSD1-1/4" se fija contra additional_skus compactado ("bsd114"),
+    pero un SKU propio identico gana (sort_by)."""
+    pin = search_service._exact_sku_search(" BSD1-1/4 ", "")
+    assert pin["filter_by"] == "(sku_lower:=`bsd1-1/4` || additional_skus:=`bsd114`)"
+    assert pin["sort_by"] == "_eval(sku_lower:=`bsd1-1/4`):desc,sales_count:desc"
+    # Solo separadores: nada que comparar en additional_skus.
+    assert search_service._exact_sku_search("--", "")["filter_by"] == "sku_lower:=`--`"
 
 
 async def test_exact_sku_pin_goes_first_and_counts_once(db, typesense_on, monkeypatch):

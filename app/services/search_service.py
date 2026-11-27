@@ -145,11 +145,22 @@ def build_search_params(normalized_q: str, *, filter_by: str, sort_by: Optional[
 
 def _exact_sku_search(raw_q: str, filter_by: str) -> dict[str, Any]:
     """Pin de SKU exacto: cubre cualquier formato de SKU (con espacios, fracciones, guiones)
-    que la busqueda de texto no garantiza en primer lugar - ver "Phase 0 results"."""
-    sku_filter = f"sku_lower:={_quote(raw_q.strip().lower())}"
+    que la busqueda de texto no garantiza en primer lugar - ver "Phase 0 results".
+
+    Tambien fija por un codigo de additional_skus (SKUs adicionales de SICAR y codigos de
+    proveedor, p. ej. "1222V" de URREA para el sku "U1222V"), comparado compactado. Si el codigo
+    tambien es el SKU propio de otro producto (codigos numericos de otras marcas), gana el SKU
+    propio: el _eval de sort_by lo pone primero."""
+    raw = raw_q.strip().lower()
+    own_sku = f"sku_lower:={_quote(raw)}"
+    sku_filter = own_sku
+    compact = search_index.compact_sku(raw)
+    if compact:
+        sku_filter = f"({own_sku} || additional_skus:={_quote(compact)})"
     return {
         "q": "*",
         "filter_by": f"{sku_filter} && {filter_by}" if filter_by else sku_filter,
+        "sort_by": f"_eval({own_sku}):desc,sales_count:desc",
         "per_page": 1,
         "include_fields": "id",
     }

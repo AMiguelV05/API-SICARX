@@ -8,11 +8,12 @@ from decimal import Decimal
 
 import httpx
 import pytest
-from sqlalchemy import delete
+from sqlalchemy import delete, insert
 
 from app.core import database
 from app.core.config import settings
 from app.models.product import Product
+from app.models.supplier_product import SupplierProduct
 from app.schemas.search import SearchFilter
 from app.services import search_index, search_service, typesense_client
 from app.worker import search_index_worker
@@ -60,7 +61,16 @@ CATALOG = [
                             price=Decimal("80.00"), sales_count=Decimal("40"))),
     ("nivel_foto", dict(name="Nivel de aluminio 24 pulgadas", sku="NIV-C", image_url="https://img.example/n.jpg",
                         price=Decimal("250.00"))),
+    # Codigos de proveedor (SUPPLIER_CODES): en SICAR el sku de URREA es "U" + su codigo.
+    ("flexometro_urrea", dict(name="Flexómetro de bolsillo 5 m, URREA", sku="UFH5M", brand="Urrea")),
+    # Emparejado por codigo de barras: su sku no se parece al codigo de URREA.
+    ("escuadra_surtek", dict(name='Escuadra de carpintero 12", SURTEK', sku="7501206600001", brand="Surtek")),
+    # Otra marca cuyo SKU propio es identico al codigo de URREA de dado_9mm.
+    ("colision_7409m", dict(name="Cadena de rodillos número 40, 3 m", sku="7409M")),
 ]
+
+# clave de CATALOG -> supplier_products.supplier_code (URREA)
+SUPPLIER_CODES = {"dado_9mm": "7409M", "flexometro_urrea": "FH-5M", "escuadra_surtek": "ESC12"}
 
 
 @pytest.fixture
@@ -77,6 +87,11 @@ async def indexed(monkeypatch):
             product = make_product(**overrides)
             session.add(product)
             by_key[key] = product
+        await session.flush()
+        await session.execute(insert(SupplierProduct).values([
+            {"supplier": "URREA", "supplier_code": code, "product_id": by_key[key].id, "match_method": "SKU_PREFIX"}
+            for key, code in SUPPLIER_CODES.items()
+        ]))
         await session.commit()
     try:
         await search_index_worker.full_rebuild("prueba de relevancia")
@@ -241,3 +256,17 @@ async def test_stock_and_photo_break_text_ties_and_price_range(indexed):
     async with database.AsyncSessionLocal() as session:
         result = await search_service.search(session, SearchFilter(q="nivel aluminio", min_price=100, max_price=250))
     assert [p.sicar_uuid for p in result["docs"]] == nivel[:1]
+
+
+async def test_supplier_code_finds_product_with_prefixed_sku(indexed):
+    """El codigo original de URREA encuentra el producto con sku "U" + codigo (o emparejado por
+    codigo de barras); si otra marca tiene ese codigo como SKU propio, ese va primero y el de
+    URREA tambien aparece."""
+    p = {k: v.sicar_uuid for k, v in indexed.items()}
+    assert (await _search("FH5M"))[0] == p["flexometro_urrea"]
+    assert (await _search("fh-5m"))[0] == p["flexometro_urrea"]
+    assert (await _search("esc12"))[0] == p["escuadra_surtek"]
+
+    ids = await _search("7409M")
+    assert ids[0] == p["colision_7409m"]
+    assert p["dado_9mm"] in ids

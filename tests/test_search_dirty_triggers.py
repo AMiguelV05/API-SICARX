@@ -5,7 +5,7 @@ Todo el test corre en una sola transaccion (fixture `db`), asi que now() es cons
 dentro de el: cada paso limpia la bandera y afirma NULL / NOT NULL, nunca timestamps."""
 from decimal import Decimal
 
-from sqlalchemy import text, update
+from sqlalchemy import delete, insert, text, update
 
 from app.models.product import Product
 from app.models.taxonomy import Category, product_categories
@@ -164,6 +164,73 @@ async def test_product_vehicles_insert_and_delete_mark_dirty(db):
     await _clear(db, product)
     await db.execute(product_vehicles.delete().where(product_vehicles.c.product_id == product.id))
     assert await _dirty(db, product)
+
+
+async def test_supplier_products_code_changes_mark_dirty(db):
+    """Migracion e9b3d7f1a5c2: el codigo de proveedor va en additional_skus del indice."""
+    from app.models.supplier_product import SupplierProduct
+
+    p1 = await _new_clean_product(db, sku="U1222V")
+    p2 = await _new_clean_product(db)
+    untouched = await _new_clean_product(db)
+
+    await db.execute(insert(SupplierProduct).values(
+        supplier="URREA", supplier_code="1222V", product_id=p1.id, match_method="SKU_PREFIX",
+    ))
+    assert await _dirty(db, p1)
+    assert not await _dirty(db, p2)
+    await _clear(db, p1)
+
+    # Lo que el worker de URREA reescribe en cada pasada no reindexa nada.
+    await db.execute(update(SupplierProduct).where(SupplierProduct.product_id == p1.id).values(
+        availability_status="AVAILABLE", list_price=Decimal("99.5000"),
+    ))
+    assert not await _dirty(db, p1)
+
+    await db.execute(update(SupplierProduct).where(SupplierProduct.product_id == p1.id).values(supplier_code="1222VX"))
+    assert await _dirty(db, p1)
+    await _clear(db, p1)
+
+    # Re-emparejado a otro producto: el viejo pierde el codigo y el nuevo lo gana.
+    await db.execute(update(SupplierProduct).where(SupplierProduct.product_id == p1.id).values(product_id=p2.id))
+    assert await _dirty(db, p1)
+    assert await _dirty(db, p2)
+    await _clear(db, p1)
+    await _clear(db, p2)
+
+    await db.execute(delete(SupplierProduct).where(SupplierProduct.product_id == p2.id))
+    assert await _dirty(db, p2)
+    assert not await _dirty(db, p1)
+    assert not await _dirty(db, untouched)
+
+
+async def test_supplier_products_upsert_marks_only_code_changes(db):
+    """El sync de URREA escribe con INSERT ... ON CONFLICT DO UPDATE: dispara los triggers de
+    INSERT y de UPDATE en la misma sentencia."""
+    from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+    from app.models.supplier_product import SupplierProduct
+
+    existing = await _new_clean_product(db)
+    new = await _new_clean_product(db)
+    await db.execute(insert(SupplierProduct).values(
+        supplier="URREA", supplier_code="7409M", product_id=existing.id, match_method="SKU_PREFIX",
+    ))
+    await _clear(db, existing)
+
+    stmt = pg_insert(SupplierProduct).values([
+        {"supplier": "URREA", "supplier_code": "7409M", "product_id": existing.id,
+         "match_method": "SKU_PREFIX", "availability_status": "LIMITED"},
+        {"supplier": "URREA", "supplier_code": "FH5M", "product_id": new.id,
+         "match_method": "BARCODE", "availability_status": None},
+    ])
+    stmt = stmt.on_conflict_do_update(
+        constraint="uq_supplier_products_code",
+        set_={"availability_status": stmt.excluded.availability_status, "product_id": stmt.excluded.product_id},
+    )
+    await db.execute(stmt)
+    assert not await _dirty(db, existing)
+    assert await _dirty(db, new)
 
 
 async def test_seed_synonyms_exist(db):

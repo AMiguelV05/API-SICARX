@@ -24,6 +24,9 @@ ALIAS = "products"
 # v3: sale_until (filtro onSale).
 # v4: has_image (orden por defecto: con foto antes que sin foto) y price con facet (stats
 #     para priceRange).
+# Sin subir (a proposito, para no reconstruir todo el indice): additional_skus tambien lleva los
+# codigos de proveedor (additional_codes). El esquema no cambio; la migracion e9b3d7f1a5c2 marca
+# para reindexar solo los productos con supplier_products.
 SCHEMA_VERSION = 4
 
 # sale_until para una oferta sin fecha de fin: "vigente para siempre". 2^53 cabe en int64 y
@@ -154,6 +157,16 @@ def build_schema(collection_name: str) -> dict[str, Any]:
     }
 
 
+def additional_codes(additional_skus: Iterable[Any] | None, supplier_codes: Iterable[Any] | None) -> list[str]:
+    """`additional_skus` del documento: los SKUs adicionales de SICAR mas los codigos del
+    producto en el catalogo de sus proveedores (supplier_products.supplier_code), compactados y
+    sin repetir. En SICAR los productos de URREA llevan sku = "U" + codigo (urrea_matching.py),
+    asi que sin esto buscar el codigo original de URREA ("1222V") no encuentra "U1222V":
+    sku_compact es un solo token y "1222v" no es prefijo de "u1222v"."""
+    codes = [*(additional_skus or []), *(supplier_codes or [])]
+    return list(dict.fromkeys(compact_sku(s) for s in codes if isinstance(s, str) and s.strip()))
+
+
 def to_document(row: Mapping[str, Any]) -> dict[str, Any]:
     """Fila de DOC_COLUMNS -> documento de Typesense. Funcion pura."""
     name = row["name"] or ""
@@ -170,7 +183,7 @@ def to_document(row: Mapping[str, Any]) -> dict[str, Any]:
         "name_first": name_first(normalized),
         "sku_compact": compact_sku(row["sku"]),
         "sku_lower": (row["sku"] or "").strip().lower(),
-        "additional_skus": [compact_sku(s) for s in (row["additional_skus"] or []) if isinstance(s, str) and s.strip()],
+        "additional_skus": additional_codes(row["additional_skus"], row.get("supplier_codes")),
         "brand": brand,
         "brand_lower": brand.lower() if brand else None,
         "has_brand": brand is not None,
@@ -208,7 +221,8 @@ _DOC_SELECT = """
            p.department_uuid, p.category_uuid, p.price, p.stock, p.reserved, p.sales_count,
            p.compare_at_price, p.sale_ends_at,
            (SELECT array_agg(pc.category_uuid) FROM product_categories pc WHERE pc.product_id = p.id) AS category_uuids,
-           (SELECT array_agg(pv.vehicle_uuid) FROM product_vehicles pv WHERE pv.product_id = p.id) AS vehicle_uuids
+           (SELECT array_agg(pv.vehicle_uuid) FROM product_vehicles pv WHERE pv.product_id = p.id) AS vehicle_uuids,
+           (SELECT array_agg(sp.supplier_code ORDER BY sp.id) FROM supplier_products sp WHERE sp.product_id = p.id) AS supplier_codes
     FROM products p
 """
 

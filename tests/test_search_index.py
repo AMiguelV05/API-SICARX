@@ -155,6 +155,19 @@ def test_to_document_no_brand_sold_out_and_links():
     assert doc["description"] == "juego de llave"
 
 
+def test_to_document_adds_supplier_codes_to_additional_skus():
+    """El codigo original de URREA (sin el prefijo "U" del sku de SICAR) se indexa con los
+    SKUs adicionales, compactado y sin repetir."""
+    doc = to_document(_row(additional_skus=["7501206612345", "1222-V"], supplier_codes=["1222V", " ", None]))
+    assert doc["additional_skus"] == ["7501206612345", "1222v"]
+    assert doc["sku_compact"] == "u1222v"
+
+    assert to_document(_row(supplier_codes=["BSD1-1/4"]))["additional_skus"] == ["bsd114"]
+    # Filas sin la columna (o sin proveedor) quedan igual que antes.
+    assert to_document(_row(additional_skus=["AB-12"]))["additional_skus"] == ["ab12"]
+    assert to_document(_row(supplier_codes=None))["additional_skus"] == []
+
+
 def test_to_document_null_stock_and_price():
     doc = to_document(_row(stock=None, reserved=None, price=None, sales_count=None))
     assert doc["in_stock"] is False
