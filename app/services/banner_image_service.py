@@ -1,8 +1,10 @@
 """Subida de imagenes de banners: validacion y conversion a WebP con Pillow, subida a R2
 (r2_storage.py) y registro en banner_images. Tambien la limpieza diaria de huerfanas.
 
-Las medidas son por placement y variante: el diseno entrega cada pieza a ese tamano (o mas
-grande, en la misma proporcion) y aqui se reduce al ancho objetivo y se recomprime."""
+Las medidas son por placement y variante. La imagen se adapta sola: se recorta a la
+proporcion objetivo (el area que elija el admin con un cropper, o centrada si no manda
+ninguna), se reduce al tamano objetivo y se recomprime. Solo se rechaza si el area usada
+queda muy chica (se veria borrosa)."""
 import io
 import logging
 import uuid as uuid_lib
@@ -41,8 +43,7 @@ MAX_UPLOAD_BYTES = 5 * 1024 * 1024
 # Tope de pixeles del archivo de origen, revisado ANTES de decodificar (anti bomba de
 # descompresion): 40 MP sobra para cualquier pieza de banner.
 MAX_SOURCE_PIXELS = 40_000_000
-ASPECT_TOLERANCE = 0.03  # +-3 % de la proporcion objetivo
-MIN_WIDTH_RATIO = 0.8  # se acepta hasta 20 % mas chica que el ancho objetivo
+MIN_WIDTH_RATIO = 0.8  # el area recortada puede ser hasta 20 % mas chica que el ancho objetivo
 ACCEPTED_FORMATS = {"JPEG", "PNG", "WEBP"}
 WEBP_QUALITY = 82
 CACHE_CONTROL = "public, max-age=31536000, immutable"  # cada subida es un key nuevo
@@ -57,10 +58,34 @@ class ImageRejected(Exception):
         self.detail = detail
 
 
-def process_image(data: bytes, spec: ImageSpec) -> tuple[bytes, int, int]:
-    """Valida y convierte a WebP (sin metadatos, orientacion EXIF aplicada, reducida al ancho
-    objetivo si es mas grande). Bloqueante: llamar con asyncio.to_thread. Devuelve (bytes,
-    ancho, alto)."""
+@dataclass(frozen=True)
+class CropBox:
+    """Area elegida por el admin, en pixeles de la imagen ya orientada (como la muestra el
+    navegador, que aplica la orientacion EXIF)."""
+    x: int
+    y: int
+    width: int
+    height: int
+
+
+def _cover_box(left: int, top: int, w: int, h: int, ratio: float) -> tuple[int, int, int, int]:
+    """El mayor rectangulo centrado de proporcion `ratio` dentro de (left, top, w, h), como
+    (left, top, right, bottom) para Image.crop."""
+    if w / h > ratio:
+        new_w = max(1, round(h * ratio))
+        left += (w - new_w) // 2
+        w = new_w
+    else:
+        new_h = max(1, round(w / ratio))
+        top += (h - new_h) // 2
+        h = new_h
+    return left, top, left + w, top + h
+
+
+def process_image(data: bytes, spec: ImageSpec, crop: CropBox | None = None) -> tuple[bytes, int, int]:
+    """Valida, recorta a la proporcion objetivo (`crop` o centrado), reduce al tamano objetivo
+    si es mas grande y convierte a WebP (sin metadatos, orientacion EXIF aplicada).
+    Bloqueante: llamar con asyncio.to_thread. Devuelve (bytes, ancho, alto)."""
     try:
         with Image.open(io.BytesIO(data)) as img:
             if img.format not in ACCEPTED_FORMATS:
@@ -70,17 +95,30 @@ def process_image(data: bytes, spec: ImageSpec) -> tuple[bytes, int, int]:
                 raise ImageRejected(422, f"La imagen es demasiado grande ({w}x{h}).")
             img = ImageOps.exif_transpose(img)
             w, h = img.size
-            expected = spec.width / spec.height
-            if abs((w / h) / expected - 1) > ASPECT_TOLERANCE:
+
+            left, top, area_w, area_h = 0, 0, w, h
+            if crop is not None:
+                # Se recorta a los bordes: los croppers redondean y a veces se pasan 1 px.
+                left, top = max(crop.x, 0), max(crop.y, 0)
+                area_w = min(crop.x + crop.width, w) - left
+                area_h = min(crop.y + crop.height, h) - top
+                if area_w < 1 or area_h < 1:
+                    raise ImageRejected(422, f"El recorte queda fuera de la imagen ({w}x{h}).")
+            # El recorte del cropper ya trae la proporcion bloqueada; esto solo corrige el
+            # redondeo. Sin recorte, toma el centro de la imagen completa.
+            box = _cover_box(left, top, area_w, area_h, spec.width / spec.height)
+            box_w, box_h = box[2] - box[0], box[3] - box[1]
+            min_w = round(spec.width * MIN_WIDTH_RATIO)
+            if box_w < min_w:
                 raise ImageRejected(
-                    422, f"Proporcion incorrecta ({w}x{h}): se espera {spec.width}x{spec.height} o la misma proporcion.",
+                    422,
+                    f"La imagen es muy chica: el area usada mide {box_w}x{box_h} y se necesitan al menos "
+                    f"{min_w}x{round(spec.height * MIN_WIDTH_RATIO)} (ideal {spec.width}x{spec.height}).",
                 )
-            if w < spec.width * MIN_WIDTH_RATIO:
-                raise ImageRejected(
-                    422, f"La imagen es muy chica ({w}x{h}): se espera {spec.width}x{spec.height}.",
-                )
-            if w > spec.width:
-                img = img.resize((spec.width, round(spec.width * h / w)), Image.Resampling.LANCZOS)
+            if box != (0, 0, w, h):
+                img = img.crop(box)
+            if box_w > spec.width:
+                img = img.resize((spec.width, spec.height), Image.Resampling.LANCZOS)
             has_alpha = img.mode in ("RGBA", "LA", "PA") or (img.mode == "P" and "transparency" in img.info)
             target_mode = "RGBA" if has_alpha else "RGB"
             if img.mode != target_mode:

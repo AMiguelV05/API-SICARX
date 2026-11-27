@@ -124,18 +124,90 @@ async def test_upload_converts_to_webp_at_target_width(client, db, r2):
     assert body["sizeBytes"] == len(stored)
 
 
-async def test_upload_keeps_smaller_image_within_tolerance(client, db, r2):
+async def test_upload_keeps_smaller_image_within_min_size(client, db, r2):
     headers = await _headers(db)
     response = await _upload(client, headers, _image_bytes(800, 800, "JPEG"), placement="HOME_PROMO", variant="MOBILE")
     assert response.status_code == 201, response.text
     assert (response.json()["width"], response.json()["height"]) == (800, 800)
 
 
+RED, GREEN, BLUE = (200, 30, 30), (30, 200, 30), (30, 30, 200)
+
+
+def _banded_image_bytes(width: int, height: int, bands: list[tuple[int, tuple]]) -> bytes:
+    """Franjas horizontales: [(alto, color), ...] de arriba hacia abajo."""
+    img = Image.new("RGB", (width, height))
+    top = 0
+    for band_height, color in bands:
+        img.paste(color, (0, top, width, top + band_height))
+        top += band_height
+    out = io.BytesIO()
+    img.save(out, "PNG")
+    return out.getvalue()
+
+
+def _stored_image(r2, body: dict) -> Image.Image:
+    stored, _, _ = r2["put"][body["url"].removeprefix("https://media.example.com/")]
+    return Image.open(io.BytesIO(stored)).convert("RGB")
+
+
+def _close(pixel: tuple, color: tuple) -> bool:
+    return all(abs(a - b) <= 12 for a, b in zip(pixel, color))  # WebP con perdida
+
+
+async def test_upload_other_ratio_is_center_cropped(client, db, r2):
+    headers = await _headers(db)
+    # 1920x1080 -> recorte centrado de 1920x600 (y de 240 a 840): solo la franja roja.
+    data = _banded_image_bytes(1920, 1080, [(240, BLUE), (600, RED), (240, GREEN)])
+    response = await _upload(client, headers, data)
+
+    assert response.status_code == 201, response.text
+    body = response.json()
+    assert (body["width"], body["height"]) == (1920, 600)
+    img = _stored_image(r2, body)
+    assert img.size == (1920, 600)
+    for xy in [(5, 5), (1914, 5), (960, 300), (5, 594), (1914, 594)]:
+        assert _close(img.getpixel(xy), RED), xy
+
+
+async def test_upload_uses_admin_crop_area(client, db, r2):
+    headers = await _headers(db)
+    data = _banded_image_bytes(2000, 2000, [(625, GREEN), (1375, BLUE)])
+    response = await client.post(
+        f"{BASE}/images", headers=headers,
+        data={"placement": "HOME_HERO", "variant": "DESKTOP", "cropX": "0", "cropY": "0",
+              "cropWidth": "2000", "cropHeight": "626"},  # 1 px de mas por redondeo del cropper
+        files={"file": ("a.png", data, "application/octet-stream")},
+    )
+
+    assert response.status_code == 201, response.text
+    img = _stored_image(r2, response.json())
+    assert img.size == (1920, 600)
+    for xy in [(5, 5), (960, 300), (5, 594), (1914, 594)]:
+        assert _close(img.getpixel(xy), GREEN), xy
+
+
+@pytest.mark.parametrize("crop", [
+    {"cropX": "0", "cropY": "0", "cropWidth": "1920"},  # incompleto
+    {"cropX": "5000", "cropY": "0", "cropWidth": "1920", "cropHeight": "600"},  # fuera de la imagen
+    {"cropX": "0", "cropY": "0", "cropWidth": "800", "cropHeight": "250"},  # area muy chica
+])
+async def test_upload_rejects_invalid_crop(client, db, r2, crop):
+    headers = await _headers(db)
+    response = await client.post(
+        f"{BASE}/images", headers=headers,
+        data={"placement": "HOME_HERO", "variant": "DESKTOP", **crop},
+        files={"file": ("a.png", _image_bytes(2400, 750), "application/octet-stream")},
+    )
+    assert response.status_code == 422, response.text
+    assert r2["put"] == {}
+
+
 @pytest.mark.parametrize("data, expected", [
     (b"no soy una imagen", 415),
     (_image_bytes(1920, 600, "GIF"), 415),
-    (_image_bytes(1920, 1080), 422),  # proporcion
     (_image_bytes(1000, 312), 422),  # muy chica
+    (_image_bytes(1000, 1000), 422),  # el recorte centrado (1000x312) queda muy chico
 ])
 async def test_upload_rejects_invalid_images(client, db, r2, data, expected):
     headers = await _headers(db)

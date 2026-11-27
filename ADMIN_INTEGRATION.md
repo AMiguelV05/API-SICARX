@@ -432,22 +432,38 @@ con los `uuid` devueltos. Para cambiar una imagen, se sube otra y se hace `PATCH
 
 ### Imágenes: `POST /v1/admin/banners/images`
 
-`multipart/form-data` con `file` (JPG, PNG o WebP, máximo 5 MB), `placement` y `variant`
-(`DESKTOP` | `MOBILE`). Medidas esperadas (o más grandes en la misma proporción, ±3 %; hasta
-20 % más chicas de ancho):
+`multipart/form-data` con `file` (JPG, PNG o WebP, máximo 5 MB), `placement`, `variant`
+(`DESKTOP` | `MOBILE`) y, opcional, el recorte `cropX`, `cropY`, `cropWidth`, `cropHeight`
+(enteros, en píxeles de la imagen original; los cuatro o ninguno). Medidas objetivo:
 
 | Placement | `DESKTOP` | `MOBILE` |
 |---|---|---|
-| `HOME_HERO` | 1920×600 | 800×1000 |
-| `HOME_PROMO` | 900×450 | 800×800 |
+| `HOME_HERO` | 1920×600 (3.2:1) | 800×1000 (4:5) |
+| `HOME_PROMO` | 900×450 (2:1) | 800×800 (1:1) |
 
-Se convierte a WebP sin metadatos y se reduce al ancho objetivo. Respuesta `201`:
-`{ uuid, url, width, height, placement, variant, sizeBytes, createdAt }`. Muestra `url` como
-vista previa.
+Se acepta cualquier proporción. La imagen se **recorta a la proporción objetivo**:
+- Si mandas `crop*`, usa esa área.
+- Si no lo mandas, toma el centro de la imagen.
 
-- `413` más de 5 MB; `415` formato no soportado o archivo dañado; `422` proporción o tamaño
-  (el `detail` dice las medidas esperadas); `502` falló el guardado (reintentar); `503`
-  almacenamiento no configurado.
+Después se reduce al tamaño objetivo y se convierte a WebP sin metadatos. El área usada debe
+medir al menos el 80 % del ancho objetivo; si no, responde `422`, porque se vería borrosa.
+
+Como el texto va dentro de la imagen, un recorte centrado puede cortarlo. Por eso, en el
+panel:
+- Usa un cropper con la proporción bloqueada (por ejemplo `react-easy-crop` con
+  `aspect={1920/600}`) y manda su `croppedAreaPixels` redondeado como `crop*`.
+- Las coordenadas son sobre la imagen como la muestra el navegador, que ya aplica la
+  orientación EXIF, igual que la API.
+- Si el área sale 1 px de la imagen por redondeo, la API la ajusta al borde.
+
+Respuesta `201`: `{ uuid, url, width, height, placement, variant, sizeBytes, createdAt }`.
+Muestra `url` como vista previa del resultado final.
+
+- `413` más de 5 MB.
+- `415` formato no soportado o archivo dañado.
+- `422` área muy chica (el `detail` dice el mínimo), recorte incompleto o fuera de la imagen.
+- `502` falló el guardado (reintentar).
+- `503` almacenamiento no configurado.
 - Una imagen que ningún banner usa se borra a las 24 h: súbela al momento de crear o editar.
 
 ### Banners

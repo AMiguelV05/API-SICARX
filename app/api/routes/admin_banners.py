@@ -33,18 +33,28 @@ async def admin_upload_banner_image(
     file: Annotated[UploadFile, File(description="JPG, PNG o WebP, maximo 5 MB.")],
     placement: Annotated[BannerPlacement, Form()],
     variant: Annotated[BannerImageVariant, Form()],
+    crop_x: Annotated[Optional[int], Form(alias="cropX", ge=0)] = None,
+    crop_y: Annotated[Optional[int], Form(alias="cropY", ge=0)] = None,
+    crop_width: Annotated[Optional[int], Form(alias="cropWidth", ge=1)] = None,
+    crop_height: Annotated[Optional[int], Form(alias="cropHeight", ge=1)] = None,
 ):
-    """Valida la proporcion y el tamano para ese placement/variante, la convierte a WebP (sin
-    metadatos, reducida al ancho objetivo) y la sube al bucket publico. Devuelve el `uuid`
-    que se usa en `desktopImageUuid`/`mobileImageUuid`. Una imagen que ningun banner usa se
-    borra a las 24 h. `413` > 5 MB; `415` formato; `422` medidas; `502` fallo al guardar;
-    `503` almacenamiento no configurado."""
+    """Adapta la imagen a las medidas del placement/variante: la recorta a la proporcion
+    objetivo (el area `cropX/cropY/cropWidth/cropHeight` en pixeles, o centrada si no se
+    manda), la reduce al tamano objetivo, la convierte a WebP sin metadatos y la sube al
+    bucket publico. Devuelve el `uuid` que se usa en `desktopImageUuid`/`mobileImageUuid`.
+    Una imagen que ningun banner usa se borra a las 24 h. `413` > 5 MB; `415` formato; `422`
+    area muy chica o recorte invalido; `502` fallo al guardar; `503` almacenamiento no
+    configurado."""
     if not r2_storage.is_configured():
         raise HTTPException(status_code=503, detail="El almacenamiento de imagenes no esta configurado.")
+    crop_fields = (crop_x, crop_y, crop_width, crop_height)
+    if any(v is not None for v in crop_fields) and any(v is None for v in crop_fields):
+        raise HTTPException(status_code=422, detail="El recorte necesita cropX, cropY, cropWidth y cropHeight.")
+    crop = banner_image_service.CropBox(*crop_fields) if crop_x is not None else None
     spec = banner_image_service.spec_for(placement, variant)
     data = await read_upload_bounded(file, banner_image_service.MAX_UPLOAD_BYTES, status.HTTP_413_CONTENT_TOO_LARGE)
     try:
-        body, width, height = await asyncio.to_thread(banner_image_service.process_image, data, spec)
+        body, width, height = await asyncio.to_thread(banner_image_service.process_image, data, spec, crop)
     except banner_image_service.ImageRejected as e:
         raise HTTPException(status_code=e.status_code, detail=e.detail)
 
