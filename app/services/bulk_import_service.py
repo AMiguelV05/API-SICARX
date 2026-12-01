@@ -256,14 +256,29 @@ def _vehicles_matching_year(vehicles: list[Vehicle], year: int) -> list[Vehicle]
     return [v for v in vehicles if v.year_start <= year and (v.year_end is None or v.year_end >= year)]
 
 
+# asyncpg admite como maximo 32767 parametros por sentencia; un INSERT multi-VALUES usa
+# uno por columna por fila. Margen amplio para no depender del numero exacto de columnas.
+_MAX_INSERT_PARAMS = 30000
+
+
 async def _bulk_insert_pairs(db: AsyncSession, table, pairs: list[dict], conflict_cols: list[str], returning_col) -> int:
     """ON CONFLICT DO NOTHING hace esto aditivo e idempotente - subir el mismo archivo dos
-    veces no duplica ni falla."""
+    veces no duplica ni falla. Inserta por lotes: una hoja de Vehiculos se expande a un par
+    por cada vehiculo que coincide, y facilmente pasa el limite de parametros de asyncpg."""
     if not pairs:
         return 0
-    stmt = pg_insert(table).values(pairs).on_conflict_do_nothing(index_elements=conflict_cols).returning(returning_col)
-    result = await db.execute(stmt)
-    return len(result.all())
+    chunk_size = max(1, _MAX_INSERT_PARAMS // len(pairs[0]))
+    inserted = 0
+    for start in range(0, len(pairs), chunk_size):
+        stmt = (
+            pg_insert(table)
+            .values(pairs[start:start + chunk_size])
+            .on_conflict_do_nothing(index_elements=conflict_cols)
+            .returning(returning_col)
+        )
+        result = await db.execute(stmt)
+        inserted += len(result.all())
+    return inserted
 
 
 def _process_categories_rows(
