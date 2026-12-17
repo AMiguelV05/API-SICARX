@@ -13,7 +13,7 @@ from app.models.supplier_product import SupplierProduct, SupplierSyncStatus
 from app.services.urrea_pim_service import format_bullets
 from app.worker import urrea_sync_worker
 from app.worker.urrea_sync_worker import is_due, sync_bulk_catalog
-from tests.conftest import make_product
+from tests.conftest import capture_sql, make_product
 
 
 def _row(code: str, **overrides) -> dict:
@@ -145,6 +145,26 @@ async def test_unchanged_rerun_writes_nothing(db, tmp_path):
     await sync_bulk_catalog(db, path, commit=False)
     again = await sync_bulk_catalog(db, path, commit=False)
     assert (again.matched, again.changed, again.pim_fields_written) == (1, 0, 0)
+
+
+async def test_runs_with_different_row_counts_send_one_upsert_sql_text(db, tmp_path):
+    """Cada corrida escribe un numero distinto de filas. Con .values(lista) cada numero era un
+    texto SQL distinto, y asyncpg guardaba una sentencia preparada por texto y por conexion: el
+    worker crecia ~10 MB/dia (dic 2026)."""
+    codes = [f"TC{i}" for i in range(9)]
+    db.add_all([make_product(sku=f"U{c}") for c in codes])
+    await db.flush()
+
+    # Las corridas repiten los codigos anteriores (sin cambios) y agregan 2, luego 3, luego 4 nuevos.
+    # Todas de 2+ filas a proposito: con 1 fila SQLAlchemy hace un execute normal y agrega
+    # RETURNING id (una segunda forma fija, que no crece); aqui importa que no haya una por tamano.
+    async with capture_sql(db, "INSERT INTO supplier_products") as seen:
+        first = await sync_bulk_catalog(db, _write(tmp_path, [_row(c) for c in codes[:2]], "1.json"), commit=False)
+        second = await sync_bulk_catalog(db, _write(tmp_path, [_row(c) for c in codes[:5]], "2.json"), commit=False)
+        third = await sync_bulk_catalog(db, _write(tmp_path, [_row(c) for c in codes], "3.json"), commit=False)
+
+    assert (first.changed, second.changed, third.changed) == (2, 3, 4)
+    assert len(seen) == 1
 
 
 async def test_status_change_and_missing_codes(db, tmp_path):

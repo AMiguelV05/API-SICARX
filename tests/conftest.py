@@ -39,12 +39,14 @@ if not _test_db_url:
 os.environ["DATABASE_URL"] = _test_db_url
 
 import asyncio
+import contextlib
 from decimal import Decimal
 
 import pytest
 import pytest_asyncio
 from alembic import command
 from alembic.config import Config
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from app.core.database import Base
@@ -83,6 +85,25 @@ async def db() -> AsyncSession:
         await trans.rollback()
         await connection.close()
         await engine.dispose()
+
+
+@contextlib.asynccontextmanager
+async def capture_sql(db: AsyncSession, prefix: str):
+    """Junta los textos SQL distintos que empiezan con `prefix` (sin distinguir mayusculas)
+    mientras dura el bloque. asyncpg prepara y guarda cada texto distinto por conexion, asi que
+    un INSERT masivo debe producir uno solo sin importar cuantas filas lleve (app/core/bulk_sql.py)."""
+    engine = (await db.connection()).sync_connection.engine
+    seen: set[str] = set()
+
+    def listener(conn, cursor, statement, parameters, context, executemany):
+        if statement.lstrip().upper().startswith(prefix.upper()):
+            seen.add(statement)
+
+    event.listen(engine, "before_cursor_execute", listener)
+    try:
+        yield seen
+    finally:
+        event.remove(engine, "before_cursor_execute", listener)
 
 
 def make_product(**overrides) -> Product:

@@ -9,8 +9,9 @@ from openpyxl.comments import Comment
 from openpyxl.styles import Font
 from fastapi import HTTPException, status
 from sqlalchemy import select, func, or_, and_, cast, update, bindparam
-from sqlalchemy.dialects.postgresql import insert as pg_insert, JSONB, array as pg_array
+from sqlalchemy.dialects.postgresql import JSONB, array as pg_array
 from sqlalchemy.ext.asyncio import AsyncSession
+from app.core.bulk_sql import unnest_insert
 from app.models.product import Product
 from app.models.taxonomy import Category, product_categories
 from app.models.vehicle import Vehicle, product_vehicles
@@ -256,29 +257,19 @@ def _vehicles_matching_year(vehicles: list[Vehicle], year: int) -> list[Vehicle]
     return [v for v in vehicles if v.year_start <= year and (v.year_end is None or v.year_end >= year)]
 
 
-# asyncpg admite como maximo 32767 parametros por sentencia; un INSERT multi-VALUES usa
-# uno por columna por fila. Margen amplio para no depender del numero exacto de columnas.
-_MAX_INSERT_PARAMS = 30000
-
-
 async def _bulk_insert_pairs(db: AsyncSession, table, pairs: list[dict], conflict_cols: list[str], returning_col) -> int:
     """ON CONFLICT DO NOTHING hace esto aditivo e idempotente - subir el mismo archivo dos
-    veces no duplica ni falla. Inserta por lotes: una hoja de Vehiculos se expande a un par
-    por cada vehiculo que coincide, y facilmente pasa el limite de parametros de asyncpg."""
+    veces no duplica ni falla.
+
+    Una hoja de Vehiculos se expande a miles de pares: unnest_insert los manda como un arreglo
+    por columna (SQL constante, sin limite de parametros). Antes iban en lotes con .values(lista)
+    de hasta 15k filas, y cada tamano de lote dejaba una sentencia preparada en memoria (ver
+    app/core/bulk_sql.py)."""
     if not pairs:
         return 0
-    chunk_size = max(1, _MAX_INSERT_PARAMS // len(pairs[0]))
-    inserted = 0
-    for start in range(0, len(pairs), chunk_size):
-        stmt = (
-            pg_insert(table)
-            .values(pairs[start:start + chunk_size])
-            .on_conflict_do_nothing(index_elements=conflict_cols)
-            .returning(returning_col)
-        )
-        result = await db.execute(stmt)
-        inserted += len(result.all())
-    return inserted
+    stmt = unnest_insert(table, pairs).on_conflict_do_nothing(index_elements=conflict_cols).returning(returning_col)
+    result = await db.execute(stmt)
+    return len(result.all())
 
 
 def _process_categories_rows(

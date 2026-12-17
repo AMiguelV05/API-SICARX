@@ -168,14 +168,19 @@ async def _process_chunk(session: AsyncSession, rows: list[UrreaCatalogRow], see
                 upserts.append(entry)
             entry["pim_fields_applied"] = applied
 
-    # ~16 parametros por fila: lotes de 1000 para no pasar el tope de asyncpg (32767).
-    for i in range(0, len(upserts), 1000):
-        stmt = insert(SupplierProduct).values([{"supplier": SUPPLIER, **u} for u in upserts[i:i + 1000]])
+    if upserts:
+        # Filas como parametros aparte (executemany): una sola sentencia sin importar cuantas
+        # filas cambien. Con .values(lista), cada tamano distinto compilaba una sentencia nueva
+        # que se quedaba en el cache de SQLAlchemy y en el de sentencias preparadas de asyncpg:
+        # el worker crecia ~10 MB/dia desde que entro este sync (dic 2026). La tabla Core y no la
+        # entidad: con la entidad, Session.execute toma el bulk insert del ORM, que agrega
+        # RETURNING y vuelve a variar el texto SQL. Ver app/core/bulk_sql.py.
+        stmt = insert(SupplierProduct.__table__)
         stmt = stmt.on_conflict_do_update(
             constraint="uq_supplier_products_code",
             set_={**{c: getattr(stmt.excluded, c) for c in _SUPPLIER_COLUMNS}, "updated_at": func.now()},
         )
-        await session.execute(stmt)
+        await session.execute(stmt, [{"supplier": SUPPLIER, **u} for u in upserts])
     result.changed += len(upserts)
 
     await _apply_product_state(session, desired_product_state)

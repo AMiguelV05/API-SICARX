@@ -126,6 +126,7 @@ No live SICAR X call anywhere in checkout.
 - After each sync, `reserved > stock` rows trigger `notify_admin_stock_drift`.
 - Customer `ProductBasic.stock` is sourced from `available_stock`; admin lists use `ProductAdminBasic` (`stock` + `availableStock`).
 - Batched `UPDATE ... WHERE id = bindparam(...)` statements need `.execution_options(dml_strategy="core_only")`, otherwise SQLAlchemy raises `bulk synchronize of persistent objects not supported` with 2+ rows.
+- **Multi-row INSERTs: never `.values(list)`** (and no executemany + `RETURNING`): each row count is a distinct SQL text, and asyncpg keeps one prepared statement per text per connection (the URREA sync leaked ~10 MB/day in the worker that way). Without `RETURNING`: `execute(insert(Model.__table__)..., rows)` (the Core table, not the ORM entity, whose bulk path adds `RETURNING`). With `RETURNING`: `app/core/bulk_sql.unnest_insert`. Tests assert one SQL text with `tests/conftest.capture_sql`.
 
 ### Catalog
 

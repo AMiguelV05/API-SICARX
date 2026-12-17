@@ -3,8 +3,8 @@ import uuid as uuid_lib
 from datetime import datetime, timezone
 from fastapi import HTTPException, status
 from sqlalchemy import select, func, delete, insert, or_, and_, text
-from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from app.core.bulk_sql import unnest_insert
 from app.models.vehicle import Vehicle, product_vehicles
 from app.models.product import Product
 
@@ -152,8 +152,9 @@ async def patch_vehicle_products(db: AsyncSession, vehicle_uuid: str, add_uuids:
 
     added_count = 0
     if add_product_ids:
-        insert_stmt = pg_insert(product_vehicles).values(
-            [{"vehicle_uuid": vehicle_uuid, "product_id": pid} for pid in add_product_ids]
+        # unnest_insert, no .values(lista): SQL constante sin importar cuantas filas (app/core/bulk_sql.py).
+        insert_stmt = unnest_insert(
+            product_vehicles, [{"vehicle_uuid": vehicle_uuid, "product_id": pid} for pid in add_product_ids]
         ).on_conflict_do_nothing(index_elements=["vehicle_uuid", "product_id"]).returning(product_vehicles.c.product_id)
         insert_result = await db.execute(insert_stmt)
         added_count = len(insert_result.all())
@@ -273,7 +274,7 @@ async def assign_products_to_model_years(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No se encontraron vehiculos para esa combinacion de marca/modelo/anios.")
 
     rows = [{"vehicle_uuid": v.uuid, "product_id": pid} for v in vehicles for pid in product_ids]
-    insert_stmt = pg_insert(product_vehicles).values(rows).on_conflict_do_nothing(
+    insert_stmt = unnest_insert(product_vehicles, rows).on_conflict_do_nothing(
         index_elements=["vehicle_uuid", "product_id"]
     ).returning(product_vehicles.c.vehicle_uuid)
     insert_result = await db.execute(insert_stmt)
