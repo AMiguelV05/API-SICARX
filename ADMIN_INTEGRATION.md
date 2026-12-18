@@ -93,6 +93,7 @@ Busca en **todas** las cuentas, ordenado por `createdAt` desc (sin `sortBy`). Fi
 - `clientUuid`;
 - `includeDeleted` (default `false`; solo para auditar pedidos que el cliente "borró");
 - `hasBackorder` (`true`: solo pedidos con líneas sobre pedido; `false`: solo sin ellas);
+- `zoneReview` (`true`: entregas locales con dirección por confirmar antes de despachar; `false`: entregas locales sin señales; ver "Envío cobrado en el checkout");
 - `limit` (default 50) y `offset`.
 
 `clientEmail` y `clientUuid` **no** encuentran pedidos de invitado: búscalos sin esos filtros y revisa `isGuest` y `guestEmail`.
@@ -165,7 +166,7 @@ Solo para pedidos `DELIVERYMAN` con `dispatchStatus: "COMPLETE"`. El destino es
 
 - `origin` (opcional; cualquier subconjunto de `name, company, phone, email, street, number, district, city, state, zipCode, reference`) reemplaza el origen campo por campo. `state` acepta el nombre completo.
 - `options: []` es válido: ningún carrier cubre esa ruta. Solo se devuelven opciones puerta a puerta.
-- `404`; `409` si no es `DELIVERYMAN` o no está `COMPLETE`; `422` si falta dirección o dimensiones; `502` si falla envia.com (con su mensaje).
+- `404`; `409` si no es `DELIVERYMAN`, no está `COMPLETE` o es entrega local ("Entrega local: no lleva guía de paquetería"); `422` si falta dirección o dimensiones; `502` si falla envia.com (con su mensaje).
 
 **`POST .../{uuid}/shipping/generate`**: `{ weight, length, width, height, carrier, service, origin? }`. Genera una guía real (**con costo**), guarda `shippingLabel` y pasa a `DISPATCHED` en la misma transacción. Dispara `order-dispatched` al storefront con la guía. A Sicar X no se le avisa.
 
@@ -177,7 +178,7 @@ Solo para pedidos `DELIVERYMAN` con `dispatchStatus: "COMPLETE"`. El destino es
 ```
 
 - Con `shipmentId` puedes buscar el envío en el dashboard de envia.com.
-- Errores: `409` si ya tiene guía (no se regenera), si no es `DELIVERYMAN` o si no está `COMPLETE`; `422`; `502`.
+- Errores: `409` si ya tiene guía (no se regenera), si no es `DELIVERYMAN`, si no está `COMPLETE` o si es entrega local (`shippingQuote.zone == "LOCAL"`, ver "Envío cobrado en el checkout"); `422`; `502`.
 - **Riesgo conocido**: si el dashboard hace timeout mientras envia.com sí generó la guía, el admin ve un error aunque la guía ya existe (y ya se cobró). No reintentes a ciegas: revisa primero el pedido.
 
 **`POST .../{uuid}/shipping/cancel`**: `{ reason }` (obligatorio, interno; el cliente no lo ve). Cancela ante envia.com, deja `shippingLabel` en `null`, vuelve a `COMPLETE` y guarda `shippingCancellationReason` y `shippingLabelCancelledAt`.
@@ -304,11 +305,16 @@ detalle. `404` si el producto no existe.
 
 ### Envío cobrado en el checkout
 
-Cuando el cliente pagó el envío, el pedido trae `deliveryCost` (ya incluido en `total`) y `shippingQuote`:
-`{ quoteUuid, status: "QUOTED" | "MANUAL", reason, optionId, carrier, service, serviceDescription, deliveryEstimate, carrierPrice, price, currency, packages }`.
+Cuando el envío se cotizó en el checkout, el pedido trae `deliveryCost` (ya incluido en `total`; `0` si fue gratis) y `shippingQuote`:
+`{ quoteUuid, status: "QUOTED" | "MANUAL", reason, optionId, carrier, service, serviceDescription, deliveryEstimate, carrierPrice, price, currency, packages, zone, isFree, regularPrice }`.
 - `QUOTED`: el cliente eligió y pagó esa paquetería/servicio. `carrierPrice` es la tarifa de envia.com; `price` lo cobrado (con margen). `packages`: las cajas estimadas (`weightKg`, `lengthCm`, `widthCm`, `heightCm`, `pieces`).
 - `MANUAL`: el envío no se cobró (`reason`: `MISSING_DIMENSIONS`, `NO_RATES`, `UPSTREAM_ERROR`); se cotiza a mano como antes.
 - `null`: recoger en tienda o pedido anterior.
+- `zone`: `"LOCAL"` (cabecera de Cihuatlán: CP 48970/48972/48974 **y** ciudad "Cihuatlán"; $30, gratis desde $300) o `"NATIONAL"` (paquetería; desde $1,500 una opción sale gratis). En pedidos anteriores a la promoción viene `null`.
+- `isFree`: el cliente eligió la opción de envío gratis; `price` y `deliveryCost` son `0`. `regularPrice` es lo que habría costado, es decir, lo que absorbe la tienda (para reportes).
+- Pedido `LOCAL`: `optionId: "local"`, `carrier`/`service`/`carrierPrice`/`packages` en `null`, `serviceDescription: "Entrega local"`. Lo entrega el repartidor: **no lleva guía**. `POST .../shipping/quote` y `.../shipping/generate` responden `409` "Entrega local: no lleva guía de paquetería". Se marca como enviado con la transición manual de siempre (`advance-status` `COMPLETE` → `DISPATCHED`), que también dispara `order-dispatched` (sin `shippingLabel`).
+- **Revisión de dirección local** (solo admin, no se expone al cliente ni en webhooks): `shippingQuote.zoneReview` (bool) y `zoneReviewReasons` (lista) en pedidos `LOCAL`. Razones: `OUTSIDE_RADIUS` (las coordenadas de la dirección están a más de 4 km del centro de Cihuatlán; solo si la dirección trae `latitude`/`longitude`) y `UNKNOWN_NEIGHBORHOOD` (la colonia no está en la lista de colonias de la cabecera). Es solo una señal: el pedido se acepta y se cobra igual. Mostrar un aviso "Confirmar dirección" en el detalle y usar el filtro `zoneReview=true` en la lista.
+- **Regla operativa de entrega local**: el repartidor solo entrega dentro de la cabecera de Cihuatlán. Antes de despachar un pedido `LOCAL` con `zoneReview: true` (o cuya calle/colonia no sea de la cabecera), llamar al cliente y ofrecer: (a) recoger en tienda, o (b) cancelar con reembolso total (`POST /admin/orders/{uuid}/cancel`). No se cobra diferencia de envío en línea.
 
 En `POST .../shipping/quote` y `.../shipping/generate`, `weight/length/width/height` ahora son opcionales (las cuatro o ninguna, `422` si vienen incompletas): omitidas, se usan las cajas de `shippingQuote.packages`. En `generate`, `carrier`/`service` omitidos toman los que eligió el cliente (`422` si el pedido no tiene opción elegida). Si la guía real cuesta distinto de `carrierPrice`, la diferencia la absorbe la tienda (queda en el log). `shippingLabel.packages` lista todas las cajas cuando hubo más de una.
 

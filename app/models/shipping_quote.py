@@ -1,6 +1,6 @@
 import uuid
 
-from sqlalchemy import Column, DateTime, ForeignKey, Index, Integer, String, func
+from sqlalchemy import Column, DateTime, ForeignKey, Index, Integer, Numeric, String, func
 from sqlalchemy.dialects.postgresql import JSONB
 
 from app.core.database import Base
@@ -38,6 +38,15 @@ class ShippingQuote(Base):
     options = Column(JSONB, nullable=False, default=list)
     # uuids de productos sin peso/medidas (solo MISSING_DIMENSIONS).
     missing_dimensions = Column(JSONB, nullable=True)
+
+    # Envio gratis por zona (shipping_rules.py). NULL en cotizaciones previas = NATIONAL sin gratis.
+    zone = Column(String(16), nullable=True)  # LOCAL | NATIONAL
+    # Cupon (normalizado) con el que se calculo la base; POST /orders debe traer el mismo.
+    coupon_code = Column(String, nullable=True)
+    # Subtotal - descuento del cupon al cotizar (base del umbral de envio gratis).
+    pricing_base = Column(Numeric(10, 2), nullable=True)
+    # optionId que sale gratis (NULL = ninguna).
+    free_option_id = Column(String, nullable=True)
 
     created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
     expires_at = Column(DateTime(timezone=True), nullable=False)

@@ -38,6 +38,9 @@ class OrderShippingQuotePublic(CamelModel):
     delivery_estimate: Optional[str] = None
     price: Optional[float] = None
     currency: Optional[str] = None
+    zone: Optional[Literal["LOCAL", "NATIONAL"]] = Field(default=None, description="Null en pedidos anteriores al envío gratis por zona.")
+    is_free: bool = Field(default=False, description="Envío gratis por el monto del pedido.")
+    regular_price: Optional[float] = Field(default=None, description="Precio sin la promoción (lo que absorbe la tienda si isFree).")
 
 
 class OrderShippingSelection(CamelModel):

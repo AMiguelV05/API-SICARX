@@ -173,6 +173,9 @@ async def create_order(
             shipping = await shipping_quote_service.resolve_for_order(
                 db, client_account_id=client.id if client else None, products=local_products,
                 quantities=requested_quantities, snapshot=delivery_address_snapshot, selection=order_payload.shipping,
+                # Base del umbral de envio gratis: subtotal - descuento real (el envio no cuenta).
+                base=max(compute_subtotal(local_products, requested_quantities) - discount_amount, Decimal("0")),
+                coupon_code=order_payload.couponCode,
             )
         else:
             delivery_info_dict = order_payload.deliveryInfo.model_dump(exclude_none=True)

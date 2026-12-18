@@ -83,6 +83,7 @@ async def admin_list_orders(
     client_uuid: Optional[str] = Query(default=None, alias="clientUuid"),
     include_deleted: bool = Query(default=False, alias="includeDeleted"),
     has_backorder: Optional[bool] = Query(default=None, alias="hasBackorder", description="true: solo ordenes con lineas sobre pedido; false: solo sin ellas."),
+    zone_review: Optional[bool] = Query(default=None, alias="zoneReview", description="true: entregas locales con dirección por confirmar antes de despachar; false: locales sin señales."),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
 ):
@@ -99,6 +100,7 @@ async def admin_list_orders(
         limit=limit,
         offset=offset,
         has_backorder=has_backorder,
+        zone_review=zone_review,
     )
     return AdminOrderListResponse(total=total, docs=orders)
 

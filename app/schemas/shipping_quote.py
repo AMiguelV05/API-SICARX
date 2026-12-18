@@ -18,6 +18,7 @@ class ShippingQuoteCreate(CamelModel):
     products: List[ProductItem] = Field(min_length=1, description="Mismo carrito que se mandará a POST /orders.")
     address_uuid: Optional[str] = Field(default=None, description="Dirección guardada (solo cuentas, con X-Client-Token).")
     address: Optional[GuestDeliveryAddress] = Field(default=None, description="Dirección inline (solo invitados).")
+    coupon_code: Optional[str] = Field(default=None, max_length=64, description="Cupón que se mandará a POST /orders (solo cuentas). Baja la base del umbral de envío gratis; si no es válido no falla, solo no descuenta (couponApplied=false).")
 
     @model_validator(mode="after")
     def _exactly_one_address(self):
@@ -31,8 +32,16 @@ class ShippingQuoteOptionPublic(CamelModel):
     carrier: Optional[str] = None
     service_description: Optional[str] = None
     delivery_estimate: Optional[str] = None
-    price: float = Field(description="Lo que se cobra al cliente (MXN, con IVA).")
+    price: float = Field(description="Lo que se cobra al cliente (MXN, con IVA). 0 si isFree.")
+    regular_price: float = Field(description="Precio sin la promoción de envío gratis.")
+    is_free: bool = Field(default=False, description="Esta opción sale gratis por el monto del pedido.")
     currency: str
+
+
+class FreeShippingInfo(CamelModel):
+    threshold: float = Field(description="Monto a partir del cual el envío es gratis en esta zona.")
+    base: float = Field(description="Subtotal de productos menos el descuento del cupón.")
+    remaining: float = Field(description="Lo que falta para el envío gratis (0 si ya aplica).")
 
 
 class ShippingQuotePublic(CamelModel):
@@ -42,3 +51,6 @@ class ShippingQuotePublic(CamelModel):
     expires_at: datetime = Field(description="Después de esto POST /orders responde 409 y hay que volver a cotizar.")
     options: List[ShippingQuoteOptionPublic] = []
     missing_dimensions: List[str] = Field(default_factory=list, description="uuids de productos sin peso/medidas (reason MISSING_DIMENSIONS).")
+    zone: Literal["LOCAL", "NATIONAL"] = Field(description="LOCAL: cabecera de Cihuatlán (entrega propia, tarifa fija). NATIONAL: paquetería.")
+    free_shipping: FreeShippingInfo
+    coupon_applied: bool = Field(default=False, description="El couponCode mandado bajó la base del umbral.")

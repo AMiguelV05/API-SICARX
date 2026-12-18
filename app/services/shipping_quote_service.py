@@ -8,11 +8,14 @@ opcion elegida al total. El precio nunca viene del cliente.
 Si algun producto no tiene peso/medidas, o envia.com no da tarifas, el envio no se cobra en
 linea (como antes de esta funcionalidad): el pedido queda con shipping_quote.status = MANUAL y
 el admin lo cotiza a mano. Nunca se bloquea una venta por envia.com.
+
+Envio gratis por zona (shipping_rules.py): la zona LOCAL (cabecera de Cihuatlan) no llama a
+envia.com y tiene una sola opcion de tarifa fija; en NATIONAL, desde el umbral una opcion sale
+gratis. La base del umbral (subtotal - cupon) se fija al cotizar y POST /orders revalida que la
+elegibilidad no haya cambiado.
 """
 import hashlib
 import logging
-import re
-import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal
@@ -26,7 +29,8 @@ from app.core.config import settings
 from app.models.product import Product
 from app.models.shipping_quote import ShippingQuote
 from app.schemas.shipping import OrderShippingSelection
-from app.services import shipping_service
+from app.services import coupon_service, shipping_rules, shipping_service
+from app.services.order_service import compute_subtotal
 from app.services.package_dimensions_service import PackageDimensions
 from app.services.shipping_packing import build_packages
 
@@ -65,9 +69,7 @@ def items_fingerprint(quantities: dict[str, float]) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def _norm(value) -> str:
-    text = unicodedata.normalize("NFKD", str(value or "")).encode("ascii", "ignore").decode("ascii")
-    return re.sub(r"[^A-Z0-9]", "", text.upper())
+_norm = shipping_rules.norm
 
 
 def destination_key(snapshot: dict) -> str:
@@ -94,32 +96,78 @@ def apply_margin(carrier_price: Decimal) -> Decimal:
     return price.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
 
-def _shortlist(rates: list[dict]) -> list[dict]:
-    """La opcion mas barata de cada paqueteria, las MAX_OPTIONS mas baratas, con margen."""
-    cheapest: dict[str, tuple[Decimal, dict]] = {}
+def _priced(rates: list[dict]) -> list[dict]:
+    """Todas las tarifas MXN validas como opciones (sin optionId), con margen en regularPrice."""
+    priced = []
     for rate in rates:
         if (rate.get("currency") or "MXN").upper() != "MXN":
             continue
         carrier_price = Decimal(str(rate.get("totalPrice") or 0))
         if carrier_price <= 0:
             continue
-        carrier = (rate.get("carrier") or "").lower()
-        if carrier not in cheapest or carrier_price < cheapest[carrier][0]:
-            cheapest[carrier] = (carrier_price, rate)
-    ranked = sorted(cheapest.values(), key=lambda pair: pair[0])[:MAX_OPTIONS]
-    return [
-        {
-            "optionId": str(i),
+        regular = apply_margin(carrier_price)
+        priced.append({
             "carrier": rate.get("carrier"),
             "service": rate.get("service"),
             "serviceDescription": rate.get("serviceDescription"),
             "deliveryEstimate": rate.get("deliveryEstimate"),
+            "deliveryDays": shipping_rules.delivery_days(rate),
             "carrierPrice": str(carrier_price),
-            "price": str(apply_margin(carrier_price)),
+            "regularPrice": str(regular),
+            "price": str(regular),
+            "isFree": False,
             "currency": "MXN",
-        }
-        for i, (carrier_price, rate) in enumerate(ranked, start=1)
-    ]
+        })
+    return priced
+
+
+def _shortlist(priced: list[dict]) -> list[dict]:
+    """La opcion mas barata de cada paqueteria, las MAX_OPTIONS mas baratas."""
+    cheapest: dict[str, dict] = {}
+    for option in priced:
+        carrier = (option.get("carrier") or "").lower()
+        if carrier not in cheapest or Decimal(option["carrierPrice"]) < Decimal(cheapest[carrier]["carrierPrice"]):
+            cheapest[carrier] = option
+    return sorted(cheapest.values(), key=lambda o: Decimal(o["carrierPrice"]))[:MAX_OPTIONS]
+
+
+def build_national_options(rates: list[dict], base: Decimal) -> tuple[list[dict], str | None]:
+    """Opciones a mostrar y optionId de la gratis (None si no aplica). La gratis se elige entre
+    TODAS las tarifas (no solo la mas barata por paqueteria): si queda fuera del top, se agrega.
+    Va primero en la lista; las demas, de la mas barata a la mas cara."""
+    priced = _priced(rates)
+    options = _shortlist(priced)
+    free = shipping_rules.pick_free_option(priced, base)
+    if free is not None:
+        options = [free] + [o for o in options if o is not free]
+        free["price"] = "0.00"
+        free["isFree"] = True
+    for i, option in enumerate(options, start=1):
+        option["optionId"] = str(i)
+    return options, ("1" if free is not None else None)
+
+
+async def pricing_base(
+    db: AsyncSession, client_account_id: int | None, products: dict[str, Product], quantities: dict[str, float],
+    coupon_code: str | None,
+) -> tuple[Decimal, bool]:
+    """(base del umbral de envio gratis, si el cupon aplico). Vista previa sin locks, mismo
+    camino que el carrito: un cupon invalido no falla, solo no descuenta."""
+    subtotal = compute_subtotal(products, quantities, strict=False)
+    if not coupon_code:
+        return shipping_rules.money(subtotal), False
+    try:
+        coupon = await coupon_service.get_coupon_by_code(db, coupon_code)
+        await coupon_service.validate_coupon_eligibility(db, coupon, client_account_id, subtotal)
+        scoped = await coupon_service.compute_scoped_subtotal(db, coupon, products, quantities)
+        discount = coupon_service.compute_discount_amount(coupon, scoped)
+    except HTTPException:
+        return shipping_rules.money(subtotal), False
+    return shipping_rules.money(max(subtotal - discount, Decimal("0"))), True
+
+
+def normalize_coupon_code(code: str | None) -> str | None:
+    return coupon_service._normalize_code(code) if code and code.strip() else None
 
 
 async def _load_products(db: AsyncSession, uuids: list[str]) -> dict[str, Product]:
@@ -139,25 +187,45 @@ async def _load_products(db: AsyncSession, uuids: list[str]) -> dict[str, Produc
     return products
 
 
-async def create_quote(db: AsyncSession, client_account_id: int | None, quantities: dict[str, float], snapshot: dict) -> ShippingQuote:
+@dataclass(frozen=True)
+class QuoteResult:
+    quote: ShippingQuote
+    coupon_applied: bool
+
+
+async def create_quote(
+    db: AsyncSession, client_account_id: int | None, quantities: dict[str, float], snapshot: dict,
+    coupon_code: str | None = None,
+) -> QuoteResult:
     """Cotiza el envio de `quantities` a `snapshot` (ClientAddressPublic camelCase) y guarda la
-    cotizacion. Hace commit."""
+    cotizacion. `coupon_code` (solo cuentas) baja la base del umbral de envio gratis. Hace commit."""
     products = await _load_products(db, sorted(quantities))
     fingerprint = items_fingerprint(quantities)
     dest_key = destination_key(snapshot)
     now = datetime.now(timezone.utc)
+    zone = shipping_rules.zone_for(snapshot)
+    coupon_norm = normalize_coupon_code(coupon_code)
+    base, coupon_applied = await pricing_base(db, client_account_id, products, quantities, coupon_norm)
 
     def new_quote(status_: str, reason: str | None, **fields) -> ShippingQuote:
         return ShippingQuote(
             client_account_id=client_account_id, items_fingerprint=fingerprint, destination_key=dest_key,
             status=status_, reason=reason, created_at=now, expires_at=now + QUOTE_TTL,
+            zone=zone, coupon_code=coupon_norm, pricing_base=base,
             options=fields.pop("options", []), **fields,
         )
 
+    async def save(quote: ShippingQuote) -> QuoteResult:
+        return QuoteResult(await _save(db, quote), coupon_applied)
+
+    if zone == shipping_rules.LOCAL:
+        # Entrega propia: tarifa fija, sin envia.com y sin importar medidas.
+        option = shipping_rules.local_option(base)
+        return await save(new_quote(QUOTED, None, options=[option], free_option_id=option["optionId"] if option["isFree"] else None))
+
     missing = missing_dimensions(products, quantities)
     if missing:
-        quote = new_quote(NOT_QUOTABLE, MISSING_DIMENSIONS, missing_dimensions=missing)
-        return await _save(db, quote)
+        return await save(new_quote(NOT_QUOTABLE, MISSING_DIMENSIONS, missing_dimensions=missing))
 
     cached = await db.scalar(
         select(ShippingQuote)
@@ -167,13 +235,17 @@ async def create_quote(db: AsyncSession, client_account_id: int | None, quantiti
             ShippingQuote.client_account_id.is_not_distinct_from(client_account_id),
             ShippingQuote.status == QUOTED,
             ShippingQuote.created_at > now - QUOTE_REUSE_WINDOW,
+            # La gratuidad depende de la base: solo se reusa con el mismo cupon y la misma base.
+            ShippingQuote.zone == shipping_rules.NATIONAL,
+            ShippingQuote.coupon_code.is_not_distinct_from(coupon_norm),
+            ShippingQuote.pricing_base == base,
         )
         .order_by(ShippingQuote.created_at.desc())
         .limit(1)
     )
     if cached is not None:
         await db.commit()  # cierra la transaccion de lectura
-        return cached
+        return QuoteResult(cached, coupon_applied)
 
     boxes = build_packages([(_quotable_dims(products[u], q), int(q)) for u, q in quantities.items()])
     packages = [box.as_dict() for box in boxes]
@@ -193,13 +265,13 @@ async def create_quote(db: AsyncSession, client_account_id: int | None, quantiti
         )
     except (HTTPException, httpx.HTTPError) as exc:
         logger.warning(f"Cotizacion de checkout sin tarifas por error de envia.com (CP {snapshot.get('zipCode')}): {exc!r}")
-        return await _save(db, new_quote(NOT_QUOTABLE, UPSTREAM_ERROR, packages=packages))
+        return await save(new_quote(NOT_QUOTABLE, UPSTREAM_ERROR, packages=packages))
 
-    options = _shortlist(rates)
+    options, free_option_id = build_national_options(rates, base)
     if not options:
         logger.info(f"Cotizacion de checkout sin tarifas (CP {snapshot.get('zipCode')}, {len(boxes)} cajas): envio sin costo, cotizacion manual.")
-        return await _save(db, new_quote(NOT_QUOTABLE, NO_RATES, packages=packages))
-    return await _save(db, new_quote(QUOTED, None, packages=packages, options=options))
+        return await save(new_quote(NOT_QUOTABLE, NO_RATES, packages=packages))
+    return await save(new_quote(QUOTED, None, packages=packages, options=options, free_option_id=free_option_id))
 
 
 async def _save(db: AsyncSession, quote: ShippingQuote) -> ShippingQuote:
@@ -210,20 +282,24 @@ async def _save(db: AsyncSession, quote: ShippingQuote) -> ShippingQuote:
 
 
 def _manual(reason: str | None, quote_uuid: str | None) -> OrderShipping:
-    return OrderShipping(amount=None, snapshot={"quoteUuid": quote_uuid, "status": "MANUAL", "reason": reason})
+    return OrderShipping(amount=None, snapshot={
+        "quoteUuid": quote_uuid, "status": "MANUAL", "reason": reason, "zone": shipping_rules.NATIONAL,
+    })
 
 
 async def resolve_for_order(
     db: AsyncSession, *, client_account_id: int | None, products: dict[str, Product], quantities: dict[str, float],
-    snapshot: dict, selection: OrderShippingSelection | None,
+    snapshot: dict, selection: OrderShippingSelection | None, base: Decimal, coupon_code: str | None,
 ) -> OrderShipping:
     """Decide el costo de envio de un pedido DELIVERYMAN. Solo lee la BD (corre dentro de la
-    transaccion de POST /orders, con los productos bloqueados). 409 si la cotizacion no
-    corresponde a este pedido: el frontend debe volver a cotizar."""
+    transaccion de POST /orders, con los productos bloqueados). `base` = subtotal - descuento
+    real del cupon. 409 si la cotizacion no corresponde a este pedido (carrito, direccion,
+    cupon o elegibilidad de envio gratis): el frontend debe volver a cotizar."""
     if not settings.SHIPPING_CHECKOUT_ENABLED:
         return OrderShipping(amount=None, snapshot=None)
 
-    if missing_dimensions(products, quantities):
+    zone = shipping_rules.zone_for(snapshot)
+    if zone == shipping_rules.NATIONAL and missing_dimensions(products, quantities):
         return _manual(MISSING_DIMENSIONS, selection.quote_uuid if selection else None)
 
     if selection is None:
@@ -239,8 +315,15 @@ async def resolve_for_order(
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"La cotización de envío expiró; {_REQUOTE}.")
     if quote.items_fingerprint != items_fingerprint(quantities):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"El carrito cambió desde la cotización; {_REQUOTE}.")
-    if quote.destination_key != destination_key(snapshot):
+    if quote.destination_key != destination_key(snapshot) or (quote.zone and quote.zone != zone):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"La dirección de entrega cambió desde la cotización; {_REQUOTE}.")
+    if quote.zone is not None:  # cotizaciones previas al envio gratis: sin cupon ni gratuidad
+        if quote.coupon_code != normalize_coupon_code(coupon_code):
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"El cupón cambió desde la cotización; {_REQUOTE}.")
+        # Solo se revalida la elegibilidad (un precio pudo cambiar y cruzar el umbral); si sigue
+        # elegible se respeta la opcion gratis cotizada.
+        if quote.status == QUOTED and shipping_rules.is_eligible(zone, base) != (quote.free_option_id is not None):
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"El monto del pedido cambió el envío gratis; {_REQUOTE}.")
 
     if quote.status != QUOTED:
         return _manual(quote.reason, quote.uuid)
@@ -250,10 +333,21 @@ async def resolve_for_order(
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"La opción de envío elegida no existe en la cotización; {_REQUOTE}.")
 
     amount = Decimal(option["price"])
+    review = {}
+    if quote.zone == shipping_rules.LOCAL:
+        # Solo senal para el personal (el repartidor solo entrega en la cabecera): nunca rechaza.
+        reasons = shipping_rules.local_review_reasons(snapshot)
+        review = {"zoneReview": bool(reasons), "zoneReviewReasons": reasons}
+        if reasons:
+            logger.info(f"Pedido de entrega local marcado para revisar la direccion (CP {snapshot.get('zipCode')}): {', '.join(reasons)}.")
     return OrderShipping(amount=amount, snapshot={
+        **review,
         "quoteUuid": quote.uuid,
         "status": "QUOTED",
         "reason": None,
+        "zone": quote.zone or shipping_rules.NATIONAL,
+        "isFree": bool(option.get("isFree")),
+        "regularPrice": option.get("regularPrice") or option["price"],
         "optionId": option["optionId"],
         "carrier": option.get("carrier"),
         "service": option.get("service"),

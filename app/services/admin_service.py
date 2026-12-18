@@ -129,6 +129,7 @@ async def list_orders_admin(
     limit: int,
     offset: int,
     has_backorder: bool | None = None,
+    zone_review: bool | None = None,
 ) -> tuple[int, list[AdminOrderPublic]]:
     """A diferencia del resto de order_history_service.py, no esta acotado a un cliente -
     busqueda admin sobre todas las cuentas."""
@@ -151,6 +152,12 @@ async def list_orders_admin(
         # items @> '[{"fulfillment": "BACKORDER"}]': alguna linea va sobre pedido.
         backorder = Order.items.contains([{"fulfillment": "BACKORDER"}])
         condition = backorder if has_backorder else ~backorder
+        query = query.where(condition)
+        count_query = count_query.where(condition)
+    if zone_review is not None:
+        # Entregas locales cuya direccion hay que confirmar antes de despachar (ver
+        # shipping_rules.local_review_reasons); false = locales sin senales.
+        condition = Order.shipping_quote.contains({"zone": "LOCAL", "zoneReview": zone_review})
         query = query.where(condition)
         count_query = count_query.where(condition)
     if client_uuid:
@@ -447,6 +454,9 @@ async def _get_order_ready_for_shipping(db: AsyncSession, order_uuid: str) -> Or
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Orden no encontrada.")
     if (order.delivery_info or {}).get("deliveryType") != "DELIVERYMAN":
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Esta orden no es de entrega a domicilio.")
+    if (order.shipping_quote or {}).get("zone") == "LOCAL":
+        # Entrega propia en la cabecera: se despacha con el cambio manual COMPLETE -> DISPATCHED.
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Entrega local: no lleva guía de paquetería.")
     if order.dispatch_status != "COMPLETE":
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,

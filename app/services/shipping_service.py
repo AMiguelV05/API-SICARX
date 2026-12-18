@@ -11,6 +11,7 @@ from app.core.config import settings
 from app.core.retry import request_with_backoff
 from app.core.upstream_errors import raise_upstream_error
 from app.models.order import Order
+from app.services import shipping_rules
 
 # API de envios de envia.com (necesita ENVIA_API_TOKEN) - distinta de su API de Geocodes, sin llave, que llama el frontend directo.
 # Dominio depende de ENVIA_ENVIRONMENT: un token sandbox contra el dominio de produccion da 401 enganoso (parece invalido, es solo mismatch de ambiente).
@@ -311,6 +312,8 @@ async def fetch_rates(origin: dict, destination: dict, packages: list[dict], *, 
                 "service": str(raw.get("service") or raw.get("service_id") or raw.get("serviceId") or ""),
                 "serviceDescription": raw.get("serviceDescription") or raw.get("service_description") or raw.get("service_name"),
                 "deliveryEstimate": raw.get("deliveryEstimate") or raw.get("delivery_date") or raw.get("estimated_delivery"),
+                # Dias de entrega para elegir la opcion gratis mas rapida (shipping_rules).
+                "deliveryDays": shipping_rules.delivery_days(raw),
                 "totalPrice": float(raw.get("totalPrice") or raw.get("total_price") or raw.get("total") or 0),
                 "currency": raw.get("currency") or "MXN",
             })

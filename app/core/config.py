@@ -132,6 +132,26 @@ class Settings(BaseSettings):
     # Paqueterias a consultar en el checkout, separadas por coma (nombres de envia.com, p. ej.
     # "fedex,dhl,estafeta"). Vacio = todas las del catalogo (~24 llamadas por cotizacion).
     SHIPPING_QUOTE_CARRIERS: str = ""
+    # Envio gratis por zona (ver shipping_rules.py). LOCAL = CP en la lista Y ciudad igual
+    # (normalizada); todo lo demas es NATIONAL. Base del umbral = subtotal - cupon.
+    SHIPPING_LOCAL_ZIP_CODES: str = "48970,48972,48974"  # cabecera de Cihuatlan (catalogo de geocodes.envia.com)
+    SHIPPING_LOCAL_CITY: str = "Cihuatlán"
+    SHIPPING_LOCAL_FEE_MXN: Decimal = Decimal("30")
+    SHIPPING_LOCAL_FREE_FROM_MXN: Decimal = Decimal("300")
+    SHIPPING_NATIONAL_FREE_FROM_MXN: Decimal = Decimal("1500")
+    # Foraneo >= umbral: gratis la mas rapida de las opciones que cuestan <= este % de la base
+    # (si ninguna, la mas barata).
+    SHIPPING_FREE_MAX_ORDER_PCT: Decimal = Decimal("10")
+    # Senales para revisar un pedido LOCAL antes de despachar (no rechazan nada): coordenadas
+    # a mas de SHIPPING_LOCAL_RADIUS_KM del centro, o colonia fuera de la lista (catalogo de
+    # geocodes.envia.com para 48970/48972/48974, mas "Centro"). Comparacion normalizada.
+    SHIPPING_LOCAL_CENTER_LAT: float = 19.244391
+    SHIPPING_LOCAL_CENTER_LNG: float = -104.570807
+    SHIPPING_LOCAL_RADIUS_KM: float = 4.0
+    SHIPPING_LOCAL_NEIGHBORHOODS: str = (
+        "Centro,Cihuatlán Centro,Casimiro Castillo,Costalegre,El Barrito,El Brasil,Loma Bonita,"
+        "Santa Cecilia,Villa de las Flores,Educadores de México,Miguel Hidalgo,Nuevo"
+    )
 
     model_config = SettingsConfigDict(env_file=".env")
 

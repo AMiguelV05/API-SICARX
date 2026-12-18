@@ -259,7 +259,7 @@ async def test_missing_dimensions_order_is_free_and_manual(api, db, envia):
     assert r.json()["deliveryCost"] is None and r.json()["total"] == 200.0
     order = await db.scalar(select(Order).where(Order.uuid == r.json()["orderUuid"]))
     assert order.delivery_cost is None
-    assert order.shipping_quote == {"quoteUuid": None, "status": "MANUAL", "reason": "MISSING_DIMENSIONS"}
+    assert order.shipping_quote == {"quoteUuid": None, "status": "MANUAL", "reason": "MISSING_DIMENSIONS", "zone": "NATIONAL"}
 
 
 async def test_not_quotable_quote_lets_order_through_without_cost(api, db, envia):
@@ -350,3 +350,275 @@ async def test_fetch_rates_only_queries_configured_carriers(monkeypatch):
 
     rates = await shipping_service.fetch_rates({}, {}, [], context="prueba", carriers=["DHL"])
     assert asked == ["dhl"] and rates[0]["totalPrice"] == 99.0
+
+
+# --- Envio gratis por zona (shipping_rules)
+
+LOCAL_ADDRESS = {
+    "street": "Hidalgo", "extNumber": "10", "neighborhood": "El Brasil", "city": "Cihuatlán",
+    "county": "Cihuatlán", "state": "Jalisco", "zipCode": "48970",
+}
+
+# Con margen 10 % + 5: fedex ground 115, fedex express 137, dhl 148, estafeta 225.
+ZONE_RATES = [
+    {"carrier": "fedex", "service": "ground", "deliveryEstimate": "5 días", "totalPrice": 100.0, "currency": "MXN"},
+    {"carrier": "fedex", "service": "express", "deliveryEstimate": "1 día", "totalPrice": 120.0, "currency": "MXN"},
+    {"carrier": "dhl", "service": "x", "deliveryEstimate": "2-3 días", "totalPrice": 130.0, "currency": "MXN"},
+    {"carrier": "estafeta", "service": "x", "deliveryEstimate": "Día siguiente", "totalPrice": 200.0, "currency": "MXN"},
+]
+
+
+@pytest.fixture(autouse=True)
+def zone_settings(monkeypatch):
+    monkeypatch.setattr(settings, "SHIPPING_LOCAL_ZIP_CODES", "48970,48972,48974")
+    monkeypatch.setattr(settings, "SHIPPING_LOCAL_CITY", "Cihuatlán")
+    monkeypatch.setattr(settings, "SHIPPING_LOCAL_FEE_MXN", Decimal("30"))
+    monkeypatch.setattr(settings, "SHIPPING_LOCAL_FREE_FROM_MXN", Decimal("300"))
+    monkeypatch.setattr(settings, "SHIPPING_NATIONAL_FREE_FROM_MXN", Decimal("1500"))
+    monkeypatch.setattr(settings, "SHIPPING_FREE_MAX_ORDER_PCT", Decimal("10"))
+
+
+async def _account_with_address(db, address=ADDRESS):
+    client = make_client_account()
+    db.add(client)
+    await db.flush()
+    row = ClientAddress(client_account_id=client.id, street=address["street"], ext_number=address["extNumber"],
+                        neighborhood=address["neighborhood"], city=address["city"], county=address["county"],
+                        state=address["state"], zip_code=address["zipCode"])
+    db.add(row)
+    await db.flush()
+    return {"X-Client-Token": create_client_token(client.uuid)}, row.uuid
+
+
+def _account_order_body(products, qty, address_uuid, shipping=None, coupon=None):
+    body = _order_body(products, qty, shipping=shipping)
+    del body["deliveryInfo"]["address"]
+    body["deliveryInfo"]["addressUuid"] = address_uuid
+    if coupon:
+        body["couponCode"] = coupon
+    return body
+
+
+async def test_local_below_threshold_charges_fixed_fee_without_envia(api, db, envia):
+    products = await _products(db)
+    quote = await _quote(api, products, qty=2, address=LOCAL_ADDRESS)
+
+    assert quote["zone"] == "LOCAL" and quote["status"] == "QUOTED"
+    assert quote["freeShipping"] == {"threshold": 300.0, "base": 200.0, "remaining": 100.0}
+    [option] = quote["options"]
+    assert option["optionId"] == "local" and option["serviceDescription"] == "Entrega local"
+    assert (option["price"], option["regularPrice"], option["isFree"]) == (30.0, 30.0, False)
+    assert envia.calls == []
+
+    r = await api.post("/v1/orders", json=_order_body(products, 2, shipping={"quoteUuid": quote["quoteUuid"], "optionId": "local"},
+                                                      address=LOCAL_ADDRESS))
+    assert r.status_code == 201, r.text
+    assert r.json()["deliveryCost"] == 30.0 and r.json()["total"] == 230.0
+    order = await db.scalar(select(Order).where(Order.uuid == r.json()["orderUuid"]))
+    assert order.shipping_quote["zone"] == "LOCAL" and order.shipping_quote["isFree"] is False
+    assert order.shipping_quote["packages"] is None
+
+
+async def test_local_from_threshold_is_free_even_without_dimensions(api, db, envia):
+    products = await _products(db, with_dims=False)
+    quote = await _quote(api, products, qty=3, address=LOCAL_ADDRESS)
+    [option] = quote["options"]
+    assert (option["price"], option["regularPrice"], option["isFree"]) == (0.0, 30.0, True)
+    assert quote["freeShipping"]["remaining"] == 0.0 and envia.calls == []
+
+    r = await api.post("/v1/orders", json=_order_body(products, 3, shipping={"quoteUuid": quote["quoteUuid"], "optionId": "local"},
+                                                      address=LOCAL_ADDRESS))
+    assert r.status_code == 201, r.text
+    assert r.json()["deliveryCost"] == 0.0 and r.json()["total"] == 300.0
+    order = await db.scalar(select(Order).where(Order.uuid == r.json()["orderUuid"]))
+    assert order.delivery_cost == Decimal("0.00")
+    assert order.shipping_quote["isFree"] is True and order.shipping_quote["regularPrice"] == "30.00"
+
+
+async def test_local_order_without_shipping_requires_quote(api, db, envia):
+    products = await _products(db, with_dims=False)
+    r = await api.post("/v1/orders", json=_order_body(products, 2, address=LOCAL_ADDRESS))
+    assert r.status_code == 409
+
+
+@pytest.mark.parametrize("override", [{"city": "Barra de Navidad"}, {"zipCode": "48987"}])
+async def test_local_zip_or_city_mismatch_is_national(api, db, envia, override):
+    products = await _products(db)
+    quote = await _quote(api, products, address={**LOCAL_ADDRESS, **override})
+    assert quote["zone"] == "NATIONAL" and len(envia.calls) == 1
+
+
+async def test_national_from_threshold_frees_fastest_cheap_option(api, db, envia):
+    envia.rates = list(ZONE_RATES)
+    products = await _products(db)
+    quote = await _quote(api, products, qty=15)  # base 1500, tope 150
+
+    assert quote["zone"] == "NATIONAL" and quote["freeShipping"]["remaining"] == 0.0
+    # fedex express (137, 1 dia) gana aunque no es la mas barata ni la mas barata de su paqueteria:
+    # se agrega al frente. estafeta (1 dia) queda fuera del tope.
+    assert [(o["optionId"], o["carrier"], o["price"], o["regularPrice"], o["isFree"]) for o in quote["options"]] == [
+        ("1", "fedex", 0.0, 137.0, True),
+        ("2", "fedex", 115.0, 115.0, False),
+        ("3", "dhl", 148.0, 148.0, False),
+        ("4", "estafeta", 225.0, 225.0, False),
+    ]
+
+    r = await api.post("/v1/orders", json=_order_body(products, 15, shipping={"quoteUuid": quote["quoteUuid"], "optionId": "1"}))
+    assert r.status_code == 201, r.text
+    assert r.json()["deliveryCost"] == 0.0 and r.json()["total"] == 1500.0
+    order = await db.scalar(select(Order).where(Order.uuid == r.json()["orderUuid"]))
+    assert order.shipping_quote["zone"] == "NATIONAL" and order.shipping_quote["isFree"] is True
+    assert order.shipping_quote["service"] == "express" and order.shipping_quote["regularPrice"] == "137.00"
+
+
+async def test_national_paid_option_still_charged_when_free_exists(api, db, envia):
+    envia.rates = list(ZONE_RATES)
+    products = await _products(db)
+    quote = await _quote(api, products, qty=15)
+    r = await api.post("/v1/orders", json=_order_body(products, 15, shipping={"quoteUuid": quote["quoteUuid"], "optionId": "4"}))
+    assert r.status_code == 201, r.text
+    assert r.json()["deliveryCost"] == 225.0 and r.json()["total"] == 1725.0
+
+
+async def test_national_without_cheap_option_frees_cheapest(api, db, envia):
+    envia.rates = list(ZONE_RATES)
+    products = await _products(db)
+    for p in products:
+        p.price = Decimal("70.00")
+    await db.flush()
+    quote = await _quote(api, products, qty=22)  # base 1540, tope 154: candidatas 115/137/148
+    assert quote["options"][0]["regularPrice"] == 137.0 and quote["options"][0]["isFree"]
+
+    envia.rates = [r for r in ZONE_RATES if r["carrier"] == "estafeta"]
+    quote = await _quote(api, products, qty=23)  # sin candidatas en el tope: la mas barata
+    assert [(o["regularPrice"], o["isFree"]) for o in quote["options"]] == [(225.0, True)]
+
+
+async def test_national_below_threshold_has_no_free_option(api, db, envia):
+    envia.rates = list(ZONE_RATES)
+    products = await _products(db)
+    quote = await _quote(api, products, qty=14)
+    assert quote["freeShipping"] == {"threshold": 1500.0, "base": 1400.0, "remaining": 100.0}
+    assert not any(o["isFree"] for o in quote["options"])
+
+
+async def test_coupon_lowers_base_below_threshold(api, db, envia):
+    from app.models.coupon import Coupon
+    db.add(Coupon(code="MENOS200", discount_type="FIXED_AMOUNT", discount_value=Decimal("200"), scope_type="ORDER"))
+    envia.rates = list(ZONE_RATES)
+    headers, address_uuid = await _account_with_address(db)
+    products = await _products(db)
+
+    body = {"products": _cart(products, 15), "addressUuid": address_uuid}
+    r = await api.post("/v1/shipping/quotes", json={**body, "couponCode": "menos200"}, headers=headers)
+    assert r.status_code == 201, r.text
+    with_coupon = r.json()
+    assert with_coupon["couponApplied"] is True and with_coupon["freeShipping"]["base"] == 1300.0
+    assert not any(o["isFree"] for o in with_coupon["options"])
+
+    r = await api.post("/v1/shipping/quotes", json={**body, "couponCode": "NOEXISTE"}, headers=headers)
+    assert r.status_code == 201 and r.json()["couponApplied"] is False and r.json()["freeShipping"]["base"] == 1500.0
+
+    # Cotizacion sin cupon (gratis) usada en un pedido con cupon -> 409.
+    r = await api.post("/v1/shipping/quotes", json=body, headers=headers)
+    no_coupon = r.json()
+    assert no_coupon["options"][0]["isFree"] and no_coupon["quoteUuid"] != with_coupon["quoteUuid"]
+    order_body = _account_order_body(products, 15, address_uuid, shipping={"quoteUuid": no_coupon["quoteUuid"], "optionId": "1"},
+                                     coupon="MENOS200")
+    r = await api.post("/v1/orders", json=order_body, headers=headers)
+    assert r.status_code == 409 and "cupón" in r.json()["detail"]
+
+
+async def test_coupon_quote_used_with_same_coupon(api, db, envia):
+    from app.models.coupon import Coupon
+    db.add(Coupon(code="MENOS200", discount_type="FIXED_AMOUNT", discount_value=Decimal("200"), scope_type="ORDER"))
+    envia.rates = list(ZONE_RATES)
+    headers, address_uuid = await _account_with_address(db)
+    products = await _products(db)
+
+    r = await api.post("/v1/shipping/quotes", json={"products": _cart(products, 15), "addressUuid": address_uuid, "couponCode": "MENOS200"},
+                       headers=headers)
+    quote = r.json()
+    order_body = _account_order_body(products, 15, address_uuid, shipping={"quoteUuid": quote["quoteUuid"], "optionId": "1"},
+                                     coupon="menos200")
+    r = await api.post("/v1/orders", json=order_body, headers=headers)
+    assert r.status_code == 201, r.text
+    assert r.json()["deliveryCost"] == 115.0 and r.json()["total"] == 1415.0
+
+
+async def test_guest_quote_with_coupon_is_rejected(api, db, envia):
+    products = await _products(db)
+    r = await api.post("/v1/shipping/quotes", json={"products": _cart(products), "address": ADDRESS, "couponCode": "X"})
+    assert r.status_code == 400
+
+
+@pytest.mark.parametrize("new_price, expected", [(Decimal("90.00"), 409), (Decimal("101.00"), 201)])
+async def test_price_change_rechecks_free_shipping_eligibility(api, db, envia, new_price, expected):
+    envia.rates = list(ZONE_RATES)
+    products = await _products(db)
+    quote = await _quote(api, products, qty=15)
+    assert quote["options"][0]["isFree"]
+    body = _order_body(products, 15, shipping={"quoteUuid": quote["quoteUuid"], "optionId": "1"})
+
+    await db.execute(update(type(products[0])).where(type(products[0]).id == products[0].id).values(price=new_price))
+    r = await api.post("/v1/orders", json=body)
+    assert r.status_code == expected, r.text
+    if expected == 201:
+        assert r.json()["deliveryCost"] == 0.0  # sigue elegible: se respeta la opcion gratis cotizada
+
+
+async def test_quote_reuse_requires_same_base(api, db, envia):
+    envia.rates = list(ZONE_RATES)
+    products = await _products(db)
+    first = await _quote(api, products, qty=15)
+    await db.execute(update(type(products[0])).where(type(products[0]).id == products[0].id).values(price=Decimal("90.00")))
+    second = await _quote(api, products, qty=15)
+    assert second["quoteUuid"] != first["quoteUuid"] and len(envia.calls) == 2
+    assert not any(o["isFree"] for o in second["options"])
+
+
+async def test_admin_label_rejected_for_local_order(api, db, envia):
+    products = await _products(db)
+    quote = await _quote(api, products, qty=2, address=LOCAL_ADDRESS)
+    r = await api.post("/v1/orders", json=_order_body(products, 2, shipping={"quoteUuid": quote["quoteUuid"], "optionId": "local"},
+                                                      address=LOCAL_ADDRESS))
+    order = await db.scalar(select(Order).where(Order.uuid == r.json()["orderUuid"]))
+    order.dispatch_status = "COMPLETE"
+    await db.flush()
+    for call in (admin_service.quote_shipping(db, order.uuid, ShippingQuoteRequest()),
+                 admin_service.generate_shipping_label(db, order.uuid, ShippingGenerateRequest())):
+        with pytest.raises(HTTPException) as exc:
+            await call
+        assert exc.value.status_code == 409 and "Entrega local" in exc.value.detail
+
+
+async def test_local_order_flags_address_for_review_without_rejecting(api, db, envia, monkeypatch):
+    monkeypatch.setattr(settings, "SHIPPING_LOCAL_NEIGHBORHOODS", "El Brasil,Centro")
+    products = await _products(db)
+    suspicious = {**LOCAL_ADDRESS, "neighborhood": "Barra de Navidad", "latitude": 19.206170, "longitude": -104.679733}
+    clean = {**LOCAL_ADDRESS, "latitude": 19.243573, "longitude": -104.561203}
+
+    uuids = {}
+    for name, address in (("suspicious", suspicious), ("clean", clean)):
+        quote = await _quote(api, products, qty=2, address=address)
+        r = await api.post("/v1/orders", json=_order_body(products, 2, shipping={"quoteUuid": quote["quoteUuid"], "optionId": "local"},
+                                                          address=address))
+        assert r.status_code == 201, r.text
+        uuids[name] = r.json()["orderUuid"]
+
+    flagged = await db.scalar(select(Order).where(Order.uuid == uuids["suspicious"]))
+    assert flagged.shipping_quote["zoneReview"] is True
+    assert flagged.shipping_quote["zoneReviewReasons"] == ["OUTSIDE_RADIUS", "UNKNOWN_NEIGHBORHOOD"]
+    # Solo para el personal: la vista del cliente (y los webhooks, que usan OrderPublic) no lo llevan.
+    from app.schemas.shipping import OrderShippingQuotePublic
+    public = OrderShippingQuotePublic.model_validate(flagged.shipping_quote).model_dump(by_alias=True)
+    assert "zoneReview" not in public and "zoneReviewReasons" not in public
+    ok = await db.scalar(select(Order).where(Order.uuid == uuids["clean"]))
+    assert ok.shipping_quote["zoneReview"] is False and ok.shipping_quote["zoneReviewReasons"] == []
+
+    _, docs = await admin_service.list_orders_admin(db, status_filter=None, dispatch_status=None, client_email=None, client_uuid=None,
+                                                    include_deleted=False, limit=50, offset=0, zone_review=True)
+    assert [o.uuid for o in docs] == [uuids["suspicious"]]
+    _, docs = await admin_service.list_orders_admin(db, status_filter=None, dispatch_status=None, client_email=None, client_uuid=None,
+                                                    include_deleted=False, limit=50, offset=0, zone_review=False)
+    assert [o.uuid for o in docs] == [uuids["clean"]]

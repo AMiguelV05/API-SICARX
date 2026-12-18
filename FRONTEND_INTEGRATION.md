@@ -404,7 +404,7 @@ Content-Type: application/json
 - `couponCode` (solo cuentas): aquí es donde el cupón se valida y bloquea de verdad.
 - Campos opcionales que casi nunca hacen falta: `contentId`, `branchId`, `priceListUuid`, `wholesalePrices`.
 - **Sobre pedido**: una línea puede pedir más que `stock` si el producto tiene `backorderLeadDays`. El backend confirma el faltante con el proveedor antes de crear el pedido (puede tardar ~2 s más). El pedido guarda por línea `fulfillment: "BACKORDER"` y `backorderQuantity`.
-- `shipping` (solo `DELIVERYMAN`; con `PICKUP` → `400`): la opción elegida en `POST /v1/shipping/quotes` (ver abajo). Su precio se suma a `total`. Es obligatorio cuando la cotización salió `QUOTED`; con `NOT_QUOTABLE` manda solo `quoteUuid`. Si algún producto no tiene peso/medidas no hace falta.
+- `shipping` (solo `DELIVERYMAN`; con `PICKUP` → `400`): la opción elegida en `POST /v1/shipping/quotes` (ver abajo). Su precio se suma a `total`. Es obligatorio cuando la cotización salió `QUOTED` (siempre en entrega local, `zone: "LOCAL"`, con `optionId: "local"`); con `NOT_QUOTABLE` manda solo `quoteUuid`. En envío foráneo, si algún producto no tiene peso/medidas no hace falta. Cotiza con el mismo `couponCode` que mandarás aquí.
 
 Respuesta `201`:
 
@@ -420,7 +420,7 @@ Respuesta `201`:
 
 - `id` (UUID v4) es el `{order_id}` de `/pay`, `/cancel` y `DELETE`. `orderUuid` sirve para `GET /v1/auth/me/orders/{orderUuid}`. Guarda ambos.
 - `total` (alias `amount`) ya trae el descuento restado y el envío sumado: úsalo tal cual en el Brick. El cupón solo descuenta productos, nunca el envío.
-- `deliveryCost`: envío cobrado; `null` si no se cobró (recoger en tienda, o envío que la tienda cotiza aparte).
+- `deliveryCost`: envío cobrado; `0` (no `null`) si eligió la opción de envío gratis; `null` si no se cobró (recoger en tienda, o envío que la tienda cotiza aparte).
 - `serieFolio` y `date` siempre son `null`.
 - **Idempotency-Key**: reenvía el mismo valor en los reintentos automáticos. Si el pedido ya existe, responde `200` con el mismo body; si sigue en proceso, `409` (reintenta en unos segundos).
 
@@ -429,11 +429,11 @@ Errores:
 - `400`: carrito vacío; dirección guardada incompleta; invitado sin email, con `addressUuid` o con `couponCode`.
 - `404`: `addressUuid` que no existe o es de otra cuenta; cupón inexistente.
 - `503`: no se pudo confirmar con el proveedor una línea sobre pedido. Pide reintentar en unos minutos o bajar la cantidad a `stock`.
-- `409`: un producto sin disponibilidad (incluye una línea sobre pedido que el proveedor ya no puede surtir); cupón que ya no aplica; falta `shipping` en un carrito cotizable, o la cotización expiró / el carrito o la dirección cambiaron / el `optionId` no existe (el `detail` lo dice: vuelve a cotizar).
+- `409`: un producto sin disponibilidad (incluye una línea sobre pedido que el proveedor ya no puede surtir); cupón que ya no aplica; falta `shipping` en un carrito cotizable (o en entrega local), o la cotización expiró / el carrito, la dirección o el cupón cambiaron / el pedido ya no cumple (o ahora sí cumple) el mínimo de envío gratis que tenía la cotización / el `optionId` no existe (el `detail` lo dice: "vuelve a cotizar el envío"). Vuelve a llamar a `POST /v1/shipping/quotes` y pide al cliente confirmar la opción.
 
 ### Envío a domicilio: `POST /v1/shipping/quotes`
 
-Cotiza con envia.com el carrito a la dirección de entrega. Llámalo cuando el cliente elige `DELIVERYMAN` y tiene dirección, y otra vez si cambia el carrito o la dirección. Tarda unos segundos (consulta ~20 paqueterías): muestra un indicador de carga. Límite: 20 por minuto.
+Cotiza el envío del carrito a la dirección de entrega. Llámalo cuando el cliente elige `DELIVERYMAN` y tiene dirección, y **otra vez si cambia el carrito, la dirección o el cupón**. En envío foráneo tarda unos segundos (consulta ~20 paqueterías): muestra un indicador de carga. Límite: 20 por minuto.
 
 ```http
 POST /v1/shipping/quotes
@@ -441,27 +441,41 @@ x-api-key: <api-key>
 X-Client-Token: <opcional>
 ```
 ```json
-{ "products": [ { "uuid": "3Cny4...", "quantity": 2 } ], "addressUuid": "51cbf02f-..." }
+{ "products": [ { "uuid": "3Cny4...", "quantity": 2 } ], "addressUuid": "51cbf02f-...", "couponCode": "WELCOME10" }
 ```
 
-Mismo carrito que mandarás a `POST /v1/orders`. Cuenta → `addressUuid`; invitado → `address` (mismo objeto que en `deliveryInfo.address`). Respuesta `201`:
+Mismo carrito y mismo cupón que mandarás a `POST /v1/orders`. Cuenta → `addressUuid`; invitado → `address` (mismo objeto que en `deliveryInfo.address`).
+
+- `couponCode` (opcional, solo cuentas; invitado con `couponCode` → `400`): se usa para calcular el mínimo de envío gratis. Aquí es solo una vista previa: un cupón inválido **no** falla la cotización, se cotiza sin descuento y la respuesta trae `couponApplied: false`.
+
+Respuesta `201`:
 
 ```json
 {
   "quoteUuid": "9b2e...", "status": "QUOTED", "reason": null,
   "expiresAt": "2026-11-10T21:30:00Z",
+  "zone": "NATIONAL",
+  "freeShipping": { "threshold": 1500.0, "base": 1620.0, "remaining": 0.0 },
+  "couponApplied": true,
   "options": [
-    { "optionId": "1", "carrier": "dhl", "serviceDescription": "DHL Ground", "deliveryEstimate": "2-3 días", "price": 115.0, "currency": "MXN" },
-    { "optionId": "2", "carrier": "fedex", "serviceDescription": "FedEx Express", "deliveryEstimate": "Día siguiente", "price": 170.0, "currency": "MXN" }
+    { "optionId": "1", "carrier": "dhl", "serviceDescription": "DHL Ground", "deliveryEstimate": "2-3 días", "price": 0.0, "regularPrice": 115.0, "isFree": true, "currency": "MXN" },
+    { "optionId": "2", "carrier": "fedex", "serviceDescription": "FedEx Express", "deliveryEstimate": "Día siguiente", "price": 170.0, "regularPrice": 170.0, "isFree": false, "currency": "MXN" }
   ],
   "missingDimensions": []
 }
 ```
 
-- `status: "QUOTED"`: muestra las opciones (máx. 5, la más barata de cada paquetería, ya con IVA) y manda la elegida en `POST /v1/orders` como `shipping: { quoteUuid, optionId }`.
-- `status: "NOT_QUOTABLE"`: el envío **no se cobra en línea**; la tienda lo cotiza y te contacta. Muestra algo como "Envío por confirmar" y manda `shipping: { quoteUuid }` sin `optionId`. `reason`: `MISSING_DIMENSIONS` (algún producto sin peso/medidas, ver `missingDimensions`), `NO_RATES` (ninguna paquetería cubre ese envío, p. ej. artículos muy pesados) o `UPSTREAM_ERROR` (envia.com no respondió).
-- La cotización vence en 30 min (`expiresAt`). Cotizar dos veces el mismo carrito y dirección en 10 min devuelve la misma cotización.
-- Errores: `400`/`404`/`422` de dirección (mismas reglas que `deliveryInfo`), `409` si un producto ya no está disponible.
+- `status: "QUOTED"`: muestra las opciones y manda la elegida en `POST /v1/orders` como `shipping: { quoteUuid, optionId }`. `price` es lo que se cobra (ya con IVA); `regularPrice` es el precio sin la promoción (táchalo junto a "Gratis" cuando `isFree` es `true`).
+- `status: "NOT_QUOTABLE"` (solo foráneo): el envío **no se cobra en línea**; la tienda lo cotiza y te contacta. Muestra algo como "Envío por confirmar" y manda `shipping: { quoteUuid }` sin `optionId`. `reason`: `MISSING_DIMENSIONS` (algún producto sin peso/medidas, ver `missingDimensions`), `NO_RATES` (ninguna paquetería cubre ese envío, p. ej. artículos muy pesados) o `UPSTREAM_ERROR` (envia.com no respondió).
+- `freeShipping`: `{ threshold, base, remaining }` en MXN. `base` = subtotal de productos (con IVA) menos el descuento del cupón; el envío nunca cuenta. Si `remaining > 0`, muestra algo como "Te faltan $`remaining` para envío gratis".
+- La cotización vence en 30 min (`expiresAt`). Cotizar dos veces el mismo carrito, dirección y cupón en 10 min devuelve la misma cotización.
+- Errores: `400`/`404`/`422` de dirección (mismas reglas que `deliveryInfo`), `400` invitado con `couponCode`, `409` si un producto ya no está disponible.
+
+**Zonas** (`zone`):
+
+- `"LOCAL"` (cabecera de Cihuatlán): el `zipCode` debe ser `48970`, `48972` o `48974` **y** `city` debe ser "Cihuatlán" (sin importar mayúsculas/acentos). El formulario de dirección ya llena la ciudad a partir del CP, así que normalmente coinciden; si falta cualquiera de las dos, la dirección es `NATIONAL` (no se rechaza). Hay **una sola opción**: `optionId: "local"`, `carrier: null`, `serviceDescription: "Entrega local"`, `price` $30, o $0 (`isFree: true`) desde $300 de `base`. No consulta paqueterías (responde al instante) y funciona aunque algún producto no tenga medidas. Texto sugerido en el checkout: "Entrega local solo en la cabecera de Cihuatlán (CP 48970, 48972, 48974). Si tu dirección está fuera de la cabecera, te contactaremos para recoger en tienda o cancelar con reembolso." Agregar la misma regla a los términos y condiciones. Manda `latitude`/`longitude` del pin del mapa cuando los tengas: la tienda los usa para confirmar direcciones locales antes de despachar (nunca rechazan el pedido).
+- `"NATIONAL"` (foráneo): opciones de envia.com (máx. 5, la más barata de cada paquetería). Con `base` ≥ $1,500, **exactamente una** opción trae `isFree: true` y `price: 0` (la más rápida de las que cuestan ≤ 10 % de `base`; si ninguna, la más barata; puede ser una sexta opción agregada a la lista). Las demás se cobran a precio completo. Con `base` < $1,500 todas van a precio completo.
+- Al crear el pedido, si el cupón no es el de la cotización, o el pedido cruzó el mínimo de envío gratis en cualquier sentido (p. ej. cambió un precio), `POST /v1/orders` responde `409` "vuelve a cotizar el envío".
 
 ### Checkout de invitado
 
@@ -511,7 +525,7 @@ Lista paginada (`limit`/`offset` en la query, más recientes primero): `{ total,
 - `status` (pago): `TO_PAY` | `PAID` | `CANCELLED`. `dispatchStatus` (cumplimiento, lo controla el admin): `PENDING_ACCEPTANCE` → `PENDING` → `PREPARING` → `COMPLETE` → `DISPATCHED`. Son dos cosas distintas.
 - `id` y `sicarOrderId` son el mismo valor; usa `id`.
 - `couponCode`, `subtotal` y `discountAmount` son `null` si no hubo cupón. Si hubo, `total = subtotal - discountAmount + deliveryCost`.
-- `deliveryCost`: envío cobrado (`null` si no se cobró). `shippingQuote` (solo `DELIVERYMAN`, pedidos nuevos): `{ status: "QUOTED" | "MANUAL", reason, carrier, serviceDescription, deliveryEstimate, price, currency }`; `MANUAL` = envío por confirmar con la tienda. También vienen en los webhooks de pedido.
+- `deliveryCost`: envío cobrado (`0` si fue gratis, `null` si no se cobró). `shippingQuote` (solo `DELIVERYMAN`, pedidos nuevos): `{ status: "QUOTED" | "MANUAL", reason, carrier, serviceDescription, deliveryEstimate, price, currency, zone, isFree, regularPrice }`; `MANUAL` = envío por confirmar con la tienda. `zone` es `"LOCAL"` | `"NATIONAL"` (en entrega local `carrier` es `null` y `serviceDescription` "Entrega local"); con `isFree: true`, `price` es `0` y `regularPrice` lo que habría costado. En pedidos anteriores a la promoción `zone` y `regularPrice` vienen en `null` e `isFree` en `false`. También vienen en los webhooks de pedido.
 - `hasBackorder`/`backorderLeadDays`: si alguna línea va sobre pedido y los días hábiles estimados (el mayor). Por línea: `fulfillment` (`STOCK` | `BACKORDER`; los pedidos viejos traen `STOCK`) y `backorderQuantity` (número, piezas sobre pedido de esa línea). Muéstralo en la confirmación y en el correo de `order-confirmed`, que también trae estos campos.
 - `items[].quantity` es string. `unitPrice` y `lineTotal` llevan IVA y son **antes del cupón**; para GA4, el descuento va a nivel evento (`coupon`/`discount`). `imageUrl` puede faltar en pedidos viejos.
 - `cancellationReason`: texto solo si canceló un admin.
