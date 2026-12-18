@@ -458,14 +458,17 @@ Respuesta `201`:
   "freeShipping": { "threshold": 1500.0, "base": 1620.0, "remaining": 0.0 },
   "couponApplied": true,
   "options": [
-    { "optionId": "1", "carrier": "dhl", "serviceDescription": "DHL Ground", "deliveryEstimate": "2-3 días", "price": 0.0, "regularPrice": 115.0, "isFree": true, "currency": "MXN" },
-    { "optionId": "2", "carrier": "fedex", "serviceDescription": "FedEx Express", "deliveryEstimate": "Día siguiente", "price": 170.0, "regularPrice": 170.0, "isFree": false, "currency": "MXN" }
+    { "optionId": "1", "carrier": "dhl", "serviceDescription": "DHL Ground", "deliveryEstimate": "2-3 días", "estimatedDeliveryDate": "2026-11-13", "price": 0.0, "regularPrice": 115.0, "isFree": true, "currency": "MXN" },
+    { "optionId": "2", "carrier": "fedex", "serviceDescription": "FedEx Express", "deliveryEstimate": "Día siguiente", "estimatedDeliveryDate": "2026-11-11", "price": 170.0, "regularPrice": 170.0, "isFree": false, "currency": "MXN" }
   ],
   "missingDimensions": []
 }
 ```
 
 - `status: "QUOTED"`: muestra las opciones y manda la elegida en `POST /v1/orders` como `shipping: { quoteUuid, optionId }`. `price` es lo que se cobra (ya con IVA); `regularPrice` es el precio sin la promoción (táchalo junto a "Gratis" cuando `isFree` es `true`).
+- `estimatedDeliveryDate` (`YYYY-MM-DD` o `null`): fecha estimada de entrega. **Muéstrala en lugar de `deliveryEstimate`**, p. ej. "Entrega estimada: martes 29 de diciembre". El texto de las paqueterías mezcla días hábiles y naturales ("5-10 días" de una puede llegar después que "9-11 días" de otra), así que no sirve para comparar; úsalo solo si la fecha es `null`.
+  - Es una fecha sin hora: no uses `new Date("2026-12-29")` directo (se interpreta en UTC y en México muestra el día anterior). Usa `new Date(y, m - 1, d)` o formatea con `timeZone: "UTC"`.
+  - No la presentes como garantía ("a más tardar"): cuenta desde el día en que se cotiza y no incluye el tiempo de preparación en tienda. Si el carrito trae productos sobre pedido, avisa que se suman sus días (`backorderLeadDays`).
 - `status: "NOT_QUOTABLE"` (solo foráneo): el envío **no se cobra en línea**; la tienda lo cotiza y te contacta. Muestra algo como "Envío por confirmar" y manda `shipping: { quoteUuid }` sin `optionId`. `reason`: `MISSING_DIMENSIONS` (algún producto sin peso/medidas, ver `missingDimensions`), `NO_RATES` (ninguna paquetería cubre ese envío, p. ej. artículos muy pesados) o `UPSTREAM_ERROR` (envia.com no respondió).
 - `freeShipping`: `{ threshold, base, remaining }` en MXN. `base` = subtotal de productos (con IVA) menos el descuento del cupón; el envío nunca cuenta. Si `remaining > 0`, muestra algo como "Te faltan $`remaining` para envío gratis".
 - La cotización vence en 30 min (`expiresAt`). Cotizar dos veces el mismo carrito, dirección y cupón en 10 min devuelve la misma cotización.
@@ -474,7 +477,7 @@ Respuesta `201`:
 **Zonas** (`zone`):
 
 - `"LOCAL"` (cabecera de Cihuatlán): el `zipCode` debe ser `48970`, `48972` o `48974` **y** `city` debe ser "Cihuatlán" (sin importar mayúsculas/acentos). El formulario de dirección ya llena la ciudad a partir del CP, así que normalmente coinciden; si falta cualquiera de las dos, la dirección es `NATIONAL` (no se rechaza). Hay **una sola opción**: `optionId: "local"`, `carrier: null`, `serviceDescription: "Entrega local"`, `price` $30, o $0 (`isFree: true`) desde $300 de `base`. No consulta paqueterías (responde al instante) y funciona aunque algún producto no tenga medidas. Texto sugerido en el checkout: "Entrega local solo en la cabecera de Cihuatlán (CP 48970, 48972, 48974). Si tu dirección está fuera de la cabecera, te contactaremos para recoger en tienda o cancelar con reembolso." Agregar la misma regla a los términos y condiciones. Manda `latitude`/`longitude` del pin del mapa cuando los tengas: la tienda los usa para confirmar direcciones locales antes de despachar (nunca rechazan el pedido).
-- `"NATIONAL"` (foráneo): opciones de envia.com (máx. 5, la más barata de cada paquetería). Con `base` ≥ $1,500, **exactamente una** opción trae `isFree: true` y `price: 0` (la más rápida de las que cuestan ≤ 10 % de `base`; si ninguna, la más barata; puede ser una sexta opción agregada a la lista). Las demás se cobran a precio completo. Con `base` < $1,500 todas van a precio completo.
+- `"NATIONAL"` (foráneo): opciones de envia.com (máx. 5, la más barata de cada paquetería). Con `base` ≥ $1,500, **exactamente una** opción trae `isFree: true` y `price: 0` (de las que cuestan ≤ 10 % de `base`, la de `estimatedDeliveryDate` más próxima; en empate, la más barata; si ninguna, la más barata; puede ser una sexta opción agregada a la lista). Las demás se cobran a precio completo. Con `base` < $1,500 todas van a precio completo.
 - Al crear el pedido, si el cupón no es el de la cotización, o el pedido cruzó el mínimo de envío gratis en cualquier sentido (p. ej. cambió un precio), `POST /v1/orders` responde `409` "vuelve a cotizar el envío".
 
 ### Checkout de invitado
@@ -525,7 +528,7 @@ Lista paginada (`limit`/`offset` en la query, más recientes primero): `{ total,
 - `status` (pago): `TO_PAY` | `PAID` | `CANCELLED`. `dispatchStatus` (cumplimiento, lo controla el admin): `PENDING_ACCEPTANCE` → `PENDING` → `PREPARING` → `COMPLETE` → `DISPATCHED`. Son dos cosas distintas.
 - `id` y `sicarOrderId` son el mismo valor; usa `id`.
 - `couponCode`, `subtotal` y `discountAmount` son `null` si no hubo cupón. Si hubo, `total = subtotal - discountAmount + deliveryCost`.
-- `deliveryCost`: envío cobrado (`0` si fue gratis, `null` si no se cobró). `shippingQuote` (solo `DELIVERYMAN`, pedidos nuevos): `{ status: "QUOTED" | "MANUAL", reason, carrier, serviceDescription, deliveryEstimate, price, currency, zone, isFree, regularPrice }`; `MANUAL` = envío por confirmar con la tienda. `zone` es `"LOCAL"` | `"NATIONAL"` (en entrega local `carrier` es `null` y `serviceDescription` "Entrega local"); con `isFree: true`, `price` es `0` y `regularPrice` lo que habría costado. En pedidos anteriores a la promoción `zone` y `regularPrice` vienen en `null` e `isFree` en `false`. También vienen en los webhooks de pedido.
+- `deliveryCost`: envío cobrado (`0` si fue gratis, `null` si no se cobró). `shippingQuote` (solo `DELIVERYMAN`, pedidos nuevos): `{ status: "QUOTED" | "MANUAL", reason, carrier, serviceDescription, deliveryEstimate, estimatedDeliveryDate, price, currency, zone, isFree, regularPrice }`; `estimatedDeliveryDate` es la fecha calculada al cotizar (no se actualiza; `null` en pedidos anteriores); `MANUAL` = envío por confirmar con la tienda. `zone` es `"LOCAL"` | `"NATIONAL"` (en entrega local `carrier` es `null` y `serviceDescription` "Entrega local"); con `isFree: true`, `price` es `0` y `regularPrice` lo que habría costado. En pedidos anteriores a la promoción `zone` y `regularPrice` vienen en `null` e `isFree` en `false`. También vienen en los webhooks de pedido.
 - `hasBackorder`/`backorderLeadDays`: si alguna línea va sobre pedido y los días hábiles estimados (el mayor). Por línea: `fulfillment` (`STOCK` | `BACKORDER`; los pedidos viejos traen `STOCK`) y `backorderQuantity` (número, piezas sobre pedido de esa línea). Muéstralo en la confirmación y en el correo de `order-confirmed`, que también trae estos campos.
 - `items[].quantity` es string. `unitPrice` y `lineTotal` llevan IVA y son **antes del cupón**; para GA4, el descuento va a nivel evento (`coupon`/`discount`). `imageUrl` puede faltar en pedidos viejos.
 - `cancellationReason`: texto solo si canceló un admin.

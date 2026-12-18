@@ -34,7 +34,8 @@ class ShippingQuote(Base):
     reason = Column(String, nullable=True)
     # Cajas consolidadas (shipping_packing.Box.as_dict) - null si no se llego a empacar.
     packages = Column(JSONB, nullable=True)
-    # [{optionId, carrier, service, serviceDescription, deliveryEstimate, carrierPrice, price, currency}]
+    # [{optionId, carrier, service, serviceDescription, deliveryEstimate, deliveryDays,
+    # estimatedDeliveryDate, carrierPrice, regularPrice, price, isFree, currency}]
     options = Column(JSONB, nullable=False, default=list)
     # uuids de productos sin peso/medidas (solo MISSING_DIMENSIONS).
     missing_dimensions = Column(JSONB, nullable=True)

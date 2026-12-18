@@ -306,7 +306,7 @@ detalle. `404` si el producto no existe.
 ### Envío cobrado en el checkout
 
 Cuando el envío se cotizó en el checkout, el pedido trae `deliveryCost` (ya incluido en `total`; `0` si fue gratis) y `shippingQuote`:
-`{ quoteUuid, status: "QUOTED" | "MANUAL", reason, optionId, carrier, service, serviceDescription, deliveryEstimate, carrierPrice, price, currency, packages, zone, isFree, regularPrice }`.
+`{ quoteUuid, status: "QUOTED" | "MANUAL", reason, optionId, carrier, service, serviceDescription, deliveryEstimate, estimatedDeliveryDate, carrierPrice, price, currency, packages, zone, isFree, regularPrice }`.
 - `QUOTED`: el cliente eligió y pagó esa paquetería/servicio. `carrierPrice` es la tarifa de envia.com; `price` lo cobrado (con margen). `packages`: las cajas estimadas (`weightKg`, `lengthCm`, `widthCm`, `heightCm`, `pieces`).
 - `MANUAL`: el envío no se cobró (`reason`: `MISSING_DIMENSIONS`, `NO_RATES`, `UPSTREAM_ERROR`); se cotiza a mano como antes.
 - `null`: recoger en tienda o pedido anterior.

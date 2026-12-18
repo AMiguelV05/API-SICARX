@@ -48,7 +48,8 @@ async def create_shipping_quote(request: Request, client: OptionalClientHeaderDe
         options=[
             ShippingQuoteOptionPublic(
                 option_id=o["optionId"], carrier=o.get("carrier"), service_description=o.get("serviceDescription"),
-                delivery_estimate=o.get("deliveryEstimate"), price=float(o["price"]),
+                delivery_estimate=o.get("deliveryEstimate"), estimated_delivery_date=o.get("estimatedDeliveryDate"),
+                price=float(o["price"]),
                 regular_price=float(o.get("regularPrice") or o["price"]), is_free=bool(o.get("isFree")),
                 currency=o.get("currency") or "MXN",
             )

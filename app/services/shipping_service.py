@@ -314,6 +314,7 @@ async def fetch_rates(origin: dict, destination: dict, packages: list[dict], *, 
                 "deliveryEstimate": raw.get("deliveryEstimate") or raw.get("delivery_date") or raw.get("estimated_delivery"),
                 # Dias de entrega para elegir la opcion gratis mas rapida (shipping_rules).
                 "deliveryDays": shipping_rules.delivery_days(raw),
+                "estimatedDeliveryDate": shipping_rules.estimated_delivery_date(raw),
                 "totalPrice": float(raw.get("totalPrice") or raw.get("total_price") or raw.get("total") or 0),
                 "currency": raw.get("currency") or "MXN",
             })

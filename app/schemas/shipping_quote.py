@@ -31,7 +31,8 @@ class ShippingQuoteOptionPublic(CamelModel):
     option_id: str = Field(description="Mandar en POST /orders como shipping.optionId.")
     carrier: Optional[str] = None
     service_description: Optional[str] = None
-    delivery_estimate: Optional[str] = None
+    delivery_estimate: Optional[str] = Field(default=None, description="Texto de la paquetería (mezcla días hábiles y naturales). Mostrarlo solo si estimatedDeliveryDate es null.")
+    estimated_delivery_date: Optional[str] = Field(default=None, description="Fecha estimada de entrega (YYYY-MM-DD) según envia.com, contando desde hoy. Null en entrega local o si la paquetería no la da.")
     price: float = Field(description="Lo que se cobra al cliente (MXN, con IVA). 0 si isFree.")
     regular_price: float = Field(description="Precio sin la promoción de envío gratis.")
     is_free: bool = Field(default=False, description="Esta opción sale gratis por el monto del pedido.")

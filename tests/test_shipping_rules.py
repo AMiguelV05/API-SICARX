@@ -180,7 +180,54 @@ def test_delivery_days(rate, expected):
     assert sr.delivery_days(rate) == expected
 
 
+# --- estimated_delivery_date ------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ({"deliveryDate": {"date": "2026-12-29", "dateDifference": 11}}, "2026-12-29"),
+        ({"deliveryDate": {"date": "2026-12-29 23:30:00"}}, "2026-12-29"),
+        ({"deliveryDate": {"date": "0000-00-00"}}, None),
+        ({"deliveryDate": {"date": ""}}, None),
+        ({"deliveryDate": {"date": None}}, None),
+        ({"deliveryDate": {}}, None),
+        ({"deliveryDate": None}, None),
+        ({"deliveryEstimate": "2-3 días"}, None),
+    ],
+)
+def test_estimated_delivery_date(raw, expected):
+    assert sr.estimated_delivery_date(raw) == expected
+
+
 # --- pick_free_option -------------------------------------------------------------------
+
+
+def _dated(option_id, regular_price, date, days):
+    return {**_opt(option_id, regular_price, days), "estimatedDeliveryDate": date}
+
+
+def test_pick_free_option_uses_date_not_carrier_text():
+    """Caso real: SCM "5-10 días" (habiles) llega despues que UPS "9-11 días" (naturales)."""
+    ups = {**_dated("ups", "11.60", "2026-12-29", 11), "deliveryEstimate": "9-11 días"}
+    scm = {**_dated("scm", "145.00", "2027-01-01", 14), "deliveryEstimate": "5-10 días"}
+    assert sr.pick_free_option([scm, ups], Decimal("1696")) is ups
+
+
+def test_pick_free_option_earlier_date_wins_when_days_tie_or_disagree():
+    early = _dated("early", "140.00", "2026-12-21", 4)
+    cheap = _dated("cheap", "100.00", "2026-12-22", 3)
+    assert sr.pick_free_option([cheap, early], Decimal("1500")) is early
+
+
+def test_pick_free_option_same_date_goes_to_cheapest():
+    a, b = _dated("a", "140.00", "2026-12-22", 3), _dated("b", "100.00", "2026-12-22", 4)
+    assert sr.pick_free_option([a, b], Decimal("1500")) is b
+
+
+def test_pick_free_option_falls_back_to_days_if_a_candidate_has_no_date():
+    dated, undated = _dated("dated", "100.00", "2026-12-22", 4), _opt("undated", "140.00", 2)
+    assert sr.pick_free_option([dated, undated], Decimal("1500")) is undated
 
 
 def _opt(option_id, regular_price, days):

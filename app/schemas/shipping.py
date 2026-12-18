@@ -36,6 +36,7 @@ class OrderShippingQuotePublic(CamelModel):
     carrier: Optional[str] = None
     service_description: Optional[str] = None
     delivery_estimate: Optional[str] = None
+    estimated_delivery_date: Optional[str] = Field(default=None, description="Fecha estimada (YYYY-MM-DD) calculada al cotizar; no se actualiza. Null en entrega local y pedidos anteriores.")
     price: Optional[float] = None
     currency: Optional[str] = None
     zone: Optional[Literal["LOCAL", "NATIONAL"]] = Field(default=None, description="Null en pedidos anteriores al envío gratis por zona.")

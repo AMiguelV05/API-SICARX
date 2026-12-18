@@ -62,7 +62,7 @@ class Order(Base):
     delivery_cost = Column(Numeric(10, 2), nullable=True)
     # Foto de la opcion de envio elegida en el checkout (shipping_quote_service.resolve_for_order):
     # {quoteUuid, status: QUOTED|MANUAL, reason, optionId, carrier, service, serviceDescription,
-    # deliveryEstimate, carrierPrice, price, currency, packages}. NULL en PICKUP y pedidos previos.
+    # deliveryEstimate, estimatedDeliveryDate, carrierPrice, price, currency, packages}. NULL en PICKUP y pedidos previos.
     shipping_quote = Column(JSONB, nullable=True)
 
     # Snapshot al crear la orden (mismo shape de build_order_payload); items agrega imageUrl por linea, no enviado a Sicar X.

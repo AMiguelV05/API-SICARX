@@ -12,6 +12,7 @@ Ver docs/superpowers/specs/2026-12-17-envio-gratis-por-zona-design.md.
 import math
 import re
 import unicodedata
+from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Literal
 
@@ -122,6 +123,7 @@ def local_option(base: Decimal) -> dict:
         "serviceDescription": "Entrega local",
         "deliveryEstimate": None,
         "deliveryDays": None,
+        "estimatedDeliveryDate": None,
         "carrierPrice": None,
         "regularPrice": str(regular),
         "price": str(Decimal("0.00") if free else regular),
@@ -156,13 +158,30 @@ def delivery_days(rate: dict) -> int | None:
     return None
 
 
+def estimated_delivery_date(raw: dict) -> str | None:
+    """Fecha estimada de entrega (ISO "YYYY-MM-DD") de una tarifa cruda de envia.com:
+    deliveryDate.date. Es la que ve el cliente: el texto deliveryEstimate mezcla dias habiles
+    y naturales segun la paqueteria y no sirve para comparar. None si falta o es invalida."""
+    delivery_date = raw.get("deliveryDate")
+    value = delivery_date.get("date") if isinstance(delivery_date, dict) else None
+    if not isinstance(value, str):
+        return None
+    try:
+        return date.fromisoformat(value.strip()[:10]).isoformat()
+    except ValueError:
+        return None
+
+
 def pick_free_option(options: list[dict], base: Decimal) -> dict | None:
     """Opcion NATIONAL que sale gratis (None si la base no llega al umbral o no hay opciones).
-    `options` traen `regularPrice` (lo que se cobraria) y `deliveryDays` (None = desconocido).
+    `options` traen `regularPrice` (lo que se cobraria), `estimatedDeliveryDate` y `deliveryDays`
+    (None = desconocidos).
 
-    Candidatas: regularPrice <= SHIPPING_FREE_MAX_ORDER_PCT % de la base. De ellas gana la de
-    menos dias (empate o dias desconocidos: la mas barata; las de dias desconocidos solo si
-    ninguna candidata los tiene). Sin candidatas: la mas barata de todas."""
+    Candidatas: regularPrice <= SHIPPING_FREE_MAX_ORDER_PCT % de la base. De ellas gana la que
+    llega antes segun `estimatedDeliveryDate`, la misma fecha que ve el cliente (dateDifference
+    de envia.com se redondea por horas y puede empatar fechas distintas). Si a alguna candidata
+    le falta la fecha, se comparan por `deliveryDays`. Empate: la mas barata. Las de entrega
+    desconocida solo ganan si ninguna la tiene. Sin candidatas: la mas barata de todas."""
     if not options or not is_eligible(NATIONAL, base):
         return None
     cap = money(base) * settings.SHIPPING_FREE_MAX_ORDER_PCT / 100
@@ -170,6 +189,8 @@ def pick_free_option(options: list[dict], base: Decimal) -> dict | None:
     candidates = [o for o in options if price(o) <= cap]
     if not candidates:
         return min(options, key=price)
+    if all(o.get("estimatedDeliveryDate") for o in candidates):
+        return min(candidates, key=lambda o: (o["estimatedDeliveryDate"], price(o)))
     known = [o for o in candidates if o.get("deliveryDays") is not None]
     if known:
         return min(known, key=lambda o: (o["deliveryDays"], price(o)))

@@ -622,3 +622,49 @@ async def test_local_order_flags_address_for_review_without_rejecting(api, db, e
     _, docs = await admin_service.list_orders_admin(db, status_filter=None, dispatch_status=None, client_email=None, client_uuid=None,
                                                     include_deleted=False, limit=50, offset=0, zone_review=False)
     assert [o.uuid for o in docs] == [uuids["clean"]]
+
+
+async def test_estimated_delivery_date_is_shown_and_saved_in_order(api, db, envia):
+    """Las fechas de envia.com (no el texto) deciden la gratis, y la misma fecha va en la
+    cotizacion y en el pedido."""
+    from app.schemas.shipping import OrderShippingQuotePublic
+
+    envia.rates = [
+        {"carrier": "scm", "service": "ground", "deliveryEstimate": "5-10 días", "deliveryDays": 14,
+         "estimatedDeliveryDate": "2027-01-01", "totalPrice": 100.0, "currency": "MXN"},
+        {"carrier": "ups", "service": "saver", "deliveryEstimate": "9-11 días", "deliveryDays": 11,
+         "estimatedDeliveryDate": "2026-12-29", "totalPrice": 120.0, "currency": "MXN"},
+    ]
+    products = await _products(db)
+    quote = await _quote(api, products, qty=15)
+    assert [(o["carrier"], o["estimatedDeliveryDate"], o["isFree"]) for o in quote["options"]] == [
+        ("ups", "2026-12-29", True), ("scm", "2027-01-01", False),
+    ]
+
+    r = await api.post("/v1/orders", json=_order_body(products, 15, shipping={"quoteUuid": quote["quoteUuid"], "optionId": "1"}))
+    assert r.status_code == 201, r.text
+    order = await db.scalar(select(Order).where(Order.uuid == r.json()["orderUuid"]))
+    assert order.shipping_quote["estimatedDeliveryDate"] == "2026-12-29"
+    assert OrderShippingQuotePublic.model_validate(order.shipping_quote).estimated_delivery_date == "2026-12-29"
+
+
+async def test_fetch_rates_parses_estimated_delivery_date(monkeypatch):
+    class Response:
+        status_code = 200
+
+        def json(self):
+            return {"meta": "rate", "data": [
+                {"carrier": "ups", "service": "saver", "totalPrice": 11.6, "deliveryEstimate": "9-11 días",
+                 "deliveryDate": {"date": "2026-12-29", "dateDifference": 11, "timeUnit": "days", "time": "23:30"}},
+            ]}
+
+    async def catalog():
+        return ["ups"]
+
+    async def post(attempt, **kwargs):
+        return Response()
+
+    monkeypatch.setattr(shipping_service, "_fetch_available_carriers", catalog)
+    monkeypatch.setattr(shipping_service, "request_with_backoff", post)
+    [rate] = await shipping_service.fetch_rates({}, {}, [], context="prueba")
+    assert (rate["estimatedDeliveryDate"], rate["deliveryDays"]) == ("2026-12-29", 11)
